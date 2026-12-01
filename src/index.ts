@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { parseAllowlist } from "./access.js";
 import { startHttpServer } from "./http-server.js";
+import { resolveApiToken } from "./keychain.js";
 import { Metrics } from "./metrics.js";
 import {
   createCaches,
@@ -96,7 +97,7 @@ async function main() {
   const config: JiraClientConfig = {
     baseUrl: getRequiredEnv("JIRA_BASE_URL"),
     email: getRequiredEnv("JIRA_EMAIL"),
-    apiToken: getRequiredEnv("JIRA_API_TOKEN"),
+    apiToken: await resolveApiToken(process.env),
     defaultProject: process.env.JIRA_DEFAULT_PROJECT?.trim() || undefined,
     customFields: parseCustomFields(process.env.JIRA_CUSTOM_FIELDS),
     allowedProjects: parseAllowlist(process.env.JIRA_ALLOWED_PROJECTS),

@@ -3,6 +3,7 @@
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
 import { basicAuthHeader } from "../auth.js";
+import { deleteKeychainToken, readKeychainToken } from "../keychain.js";
 import { getIn, readJson, targets, type ConfigTarget } from "./config-files.js";
 import { confirm, log, select } from "./prompt.js";
 
@@ -11,7 +12,9 @@ export type FoundEntry = {
   name: string;
   baseUrl: string;
   email: string;
+  // Empty when the token lives in the Keychain (keychainService) instead of the config.
   apiToken: string;
+  keychainService?: string;
 };
 
 export type TokenStatus = { state: "ok" | "invalid" | "unreachable"; detail: string };
@@ -44,10 +47,23 @@ export async function findEntries(
 
     for (const [name, value] of Object.entries(servers)) {
       const env = (value as { env?: Record<string, unknown> } | null)?.env;
-      const { JIRA_BASE_URL: baseUrl, JIRA_EMAIL: email, JIRA_API_TOKEN: apiToken } = env ?? {};
+      const {
+        JIRA_BASE_URL: baseUrl,
+        JIRA_EMAIL: email,
+        JIRA_API_TOKEN: apiToken,
+        JIRA_API_TOKEN_KEYCHAIN
+      } = env ?? {};
+      const keychainService = typeof JIRA_API_TOKEN_KEYCHAIN === "string" ? JIRA_API_TOKEN_KEYCHAIN : undefined;
 
-      if (typeof baseUrl === "string" && typeof apiToken === "string") {
-        found.push({ target, name, baseUrl, email: typeof email === "string" ? email : "", apiToken });
+      if (typeof baseUrl === "string" && (typeof apiToken === "string" || keychainService)) {
+        found.push({
+          target,
+          name,
+          baseUrl,
+          email: typeof email === "string" ? email : "",
+          apiToken: typeof apiToken === "string" ? apiToken : "",
+          keychainService
+        });
       }
     }
   }
@@ -60,12 +76,19 @@ export async function findEntries(
  *
  * @param entry Entry holding the credentials.
  * @param fetchImpl fetch, replaceable in tests.
+ * @param readToken Keychain reader for entries that keep the token there, replaceable in tests.
  * @returns Whether the token works, with a short explanation.
  */
-export async function checkToken(entry: FoundEntry, fetchImpl: typeof fetch = fetch): Promise<TokenStatus> {
+export async function checkToken(
+  entry: FoundEntry,
+  fetchImpl: typeof fetch = fetch,
+  readToken: typeof readKeychainToken = readKeychainToken
+): Promise<TokenStatus> {
   try {
+    const apiToken =
+      entry.apiToken || !entry.keychainService ? entry.apiToken : await readToken(entry.keychainService, entry.email);
     const response = await fetchImpl(`${entry.baseUrl.replace(/\/+$/, "")}/rest/api/3/myself`, {
-      headers: { Authorization: basicAuthHeader(entry.email, entry.apiToken), Accept: "application/json" },
+      headers: { Authorization: basicAuthHeader(entry.email, apiToken), Accept: "application/json" },
       signal: AbortSignal.timeout(10_000)
     });
 
@@ -172,6 +195,22 @@ export async function runRemove(cwd: string, name?: string): Promise<boolean> {
 
   const removed = await removeEntry(chosen);
   log.success(removed ? `Removed ${chosen.name} from ${chosen.target.file}` : "The entry was already gone.");
+
+  // Other entries for the same site may still use the Keychain item, so only the last one offers to delete it.
+  const shared = entries.some(
+    (entry) => entry !== chosen && entry.keychainService === chosen.keychainService && entry.email === chosen.email
+  );
+
+  if (removed && chosen.keychainService && !shared) {
+    if (await confirm(`Also delete the token from the macOS Keychain (${chosen.keychainService})?`, true)) {
+      const deleted = await deleteKeychainToken(chosen.keychainService, chosen.email).catch((error: Error) => {
+        log.warn(`Could not delete the Keychain item: ${error.message}`);
+        return false;
+      });
+      log.success(deleted ? "Deleted the Keychain item." : "No Keychain item was deleted.");
+    }
+  }
+
   log.note(
     "Revoke the API token at https://id.atlassian.com/manage-profile/security/api-tokens if it is no longer used."
   );

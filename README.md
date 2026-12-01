@@ -24,7 +24,7 @@ Required variables:
 
 - `JIRA_BASE_URL`
 - `JIRA_EMAIL`
-- `JIRA_API_TOKEN`
+- `JIRA_API_TOKEN` — or, on macOS, `JIRA_API_TOKEN_KEYCHAIN` instead (see _Keeping the token in the macOS Keychain_)
 
 Optional variables:
 
@@ -73,6 +73,15 @@ Notes:
   caught on `jira_get_issue` (its other sub-resources are matched by the key you pass), sprint
   issues from other projects are dropped from the listing, and `jira_download_attachment` needs
   `issueKey` so the attachment can be tied to a project. Users, fields and statuses are not scoped.
+- **Keeping the token in the macOS Keychain.** Instead of a plain-text `JIRA_API_TOKEN` in `.env` or
+  the client config, the server can read it from the Keychain: set `JIRA_API_TOKEN_KEYCHAIN` to the
+  Keychain _service_ name; the _account_ is `JIRA_EMAIL`. `JIRA_API_TOKEN`, when set, wins.
+  `npx jira-mcp-add --keychain` (or answering yes when the wizard asks, on macOS) stores the token
+  under `jira-mcp:<your-site>.atlassian.net` and writes only that name into the config. By hand:
+  `security add-generic-password -s jira-mcp:your-company.atlassian.net -a you@example.com -w`
+  (without a value it prompts, so the token stays out of your shell history). The server uses the
+  system `security` tool, so the option works on macOS only; every other way of providing the token
+  keeps working as before.
 - Jira **Data Center / Server** (self-hosted) uses personal access tokens instead
   and is not covered by this setup.
 - Revoke a token on the same page the moment it leaks — for instance if it ends
@@ -131,17 +140,19 @@ It then writes the server entry into one of:
 - `~/.claude.json` (Claude Code, all projects)
 
 Existing entries in those files are preserved, and the wizard offers to add the
-written file to `.gitignore`, since it holds the API token in plain text. Your
-own `package.json` is never touched.
+written file to `.gitignore`, since it holds the API token in plain text (unless the token went
+to the Keychain). Your own `package.json` is never touched.
 
 `npx jira-mcp-add --print` runs the same questions but prints the JSON instead
 of writing it, for pasting into a config by hand.
 `--stdin` reads one answer per line from piped input instead of a terminal, for scripted setup.
+`--keychain` stores the token in the macOS Keychain instead of the config file (the wizard asks
+about it on its own when it runs in a macOS terminal).
 
 `npx jira-mcp-add --list` shows every Jira entry found in the client config files and asks Jira
 whether its token still works (the token itself is never printed; the exit code is 1 when one was
 rejected). `npx jira-mcp-add --remove [name]` deletes an entry after confirmation, without touching
-the rest of the file.
+the rest of the file; for a Keychain entry it also offers to delete the Keychain item.
 
 ## Run
 

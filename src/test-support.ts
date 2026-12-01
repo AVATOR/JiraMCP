@@ -1,7 +1,7 @@
 // Shared harness for the MCP tool tests: a real MCP client talks to the server over an in-memory
 // transport, and Jira/Confluence are replaced by a fake fetch serving canned JSON.
 import { afterEach, beforeEach } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -64,4 +64,70 @@ export async function connect(
 export async function call(c: Client, name: string, args: Record<string, unknown>) {
   const result: any = await c.callTool({ name, arguments: args });
   return { result, text: result.content?.[0]?.text as string };
+}
+
+// A stand-in for the macOS `security` tool, so Keychain code runs the same on every platform and
+// never touches a real Keychain. Items live in a JSON file; every call's argv and stdin are logged.
+const FAKE_SECURITY = `#!${process.execPath}
+const fs = require("fs");
+const store = process.env.FAKE_KEYCHAIN_FILE;
+const args = process.argv.slice(2);
+const read = () => { try { return JSON.parse(fs.readFileSync(store, "utf8")); } catch { return {}; } };
+const opt = (flag) => args[args.indexOf(flag) + 1];
+const notFound = () => { console.error("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."); process.exit(44); };
+const log = (entry) => fs.appendFileSync(store + ".log", JSON.stringify(entry) + "\\n");
+if (args[0] === "-i") {
+  const input = fs.readFileSync(0, "utf8");
+  log({ args, input });
+  const [service, account, token] = [...input.matchAll(/"((?:[^"\\\\]|\\\\.)*)"/g)].map((m) => m[1].replace(/\\\\(.)/g, "$1"));
+  const items = read();
+  items[service + "\\0" + account] = token;
+  fs.writeFileSync(store, JSON.stringify(items));
+} else {
+  log({ args });
+  const items = read();
+  const key = opt("-s") + "\\0" + opt("-a");
+  if (!(key in items)) notFound();
+  if (args[0] === "find-generic-password") console.log(items[key]);
+  if (args[0] === "delete-generic-password") { delete items[key]; fs.writeFileSync(store, JSON.stringify(items)); }
+}
+`;
+
+export type FakeSecurity = {
+  /** Environment variables that put the fake first on PATH and point it at its store. */
+  env: { PATH: string; FAKE_KEYCHAIN_FILE: string };
+  /** Stored tokens by "service\\0account". */
+  items: () => Promise<Record<string, string>>;
+  /** Every call made to the fake: its argv and, for `security -i`, the commands on stdin. */
+  calls: () => Promise<{ args: string[]; input?: string }[]>;
+  put: (service: string, account: string, token: string) => Promise<void>;
+};
+
+/**
+ * Installs the fake `security` tool in dir.
+ *
+ * @param dir Existing directory owned by the test.
+ * @returns Environment for child processes and accessors for what the fake stored and was asked.
+ */
+export async function installFakeSecurity(dir: string): Promise<FakeSecurity> {
+  const bin = path.join(dir, "security");
+  const store = path.join(dir, "keychain.json");
+  await writeFile(bin, FAKE_SECURITY);
+  await chmod(bin, 0o755);
+  await writeFile(store, "{}");
+
+  const items = async () => JSON.parse(await readFile(store, "utf8")) as Record<string, string>;
+
+  return {
+    env: { PATH: `${dir}${path.delimiter}${process.env.PATH ?? ""}`, FAKE_KEYCHAIN_FILE: store },
+    items,
+    calls: async () =>
+      (await readFile(`${store}.log`, "utf8").catch(() => ""))
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+    put: async (service, account, token) => {
+      await writeFile(store, JSON.stringify({ ...(await items()), [`${service}\0${account}`]: token }));
+    }
+  };
 }

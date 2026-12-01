@@ -8,6 +8,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { installFakeSecurity } from "./test-support.js";
 
 const ADD_SCRIPT = fileURLToPath(new URL("./cli/add.js", import.meta.url));
 const GOOD_TOKEN = "good-token";
@@ -56,11 +57,11 @@ async function withProject(run: (dir: string) => Promise<void>) {
 }
 
 /** Runs jira-mcp-add in dir with one answer per line; HOME points at dir so the global config is never touched. */
-function wizard(dir: string, flags: string[], answers: string[]): Promise<Run> {
+function wizard(dir: string, flags: string[], answers: string[], extraEnv: Record<string, string> = {}): Promise<Run> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [ADD_SCRIPT, "--stdin", ...flags], {
       cwd: dir,
-      env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir }
+      env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, ...extraEnv }
     });
     let stdout = "";
     let stderr = "";
@@ -221,6 +222,74 @@ test("--list reports working and revoked tokens, and --remove deletes only the c
 
       const missing = await wizard(dir, ["--remove", "nope"], []);
       assert.match(missing.stdout, /No Jira server entry named "nope"/);
+    });
+  });
+});
+
+test("--keychain keeps the token out of the config file, and --list and --remove follow it into the Keychain", async () => {
+  await withJira(async (baseUrl) => {
+    await withProject(async (dir) => {
+      const fake = await installFakeSecurity(await mkdtemp(path.join(dir, "bin-")));
+      const service = `jira-mcp:${new URL(baseUrl).host}`;
+
+      // No gitignore question: the file holds no secret.
+      const answers = addAnswers(baseUrl, dir).filter((_, index) => index !== 9);
+      const added = await wizard(dir, ["--keychain"], answers, fake.env);
+
+      assert.equal(added.code, 0, added.stdout + added.stderr);
+      assert.match(added.stdout, /Token stored in the macOS Keychain/);
+      const raw = await readFile(path.join(dir, ".mcp.json"), "utf8");
+      assert.ok(!raw.includes(GOOD_TOKEN), "the token must not be written to the config");
+      const entry = JSON.parse(raw).mcpServers.jira_pmg;
+      assert.equal(entry.env.JIRA_API_TOKEN, undefined);
+      assert.equal(entry.env.JIRA_API_TOKEN_KEYCHAIN, service);
+      assert.deepEqual(await fake.items(), { [`${service}\0${EMAIL}`]: GOOD_TOKEN });
+      await assert.rejects(readFile(path.join(dir, ".gitignore")), { code: "ENOENT" });
+
+      const list = await wizard(dir, ["--list"], [], fake.env);
+      assert.equal(list.code, 0, list.stdout + list.stderr);
+      assert.match(list.stdout, /token works/);
+      assert.ok(!list.stdout.includes(GOOD_TOKEN));
+
+      const removed = await wizard(dir, ["--remove", "jira_pmg"], ["y", "y"], fake.env);
+      assert.match(removed.stdout, /Removed jira_pmg/);
+      assert.match(removed.stdout, /Deleted the Keychain item/);
+      assert.deepEqual(await fake.items(), {});
+    });
+  });
+});
+
+test("--remove keeps the Keychain item while another entry still uses it", async () => {
+  await withJira(async (baseUrl) => {
+    await withProject(async (dir) => {
+      const fake = await installFakeSecurity(await mkdtemp(path.join(dir, "bin-")));
+      const service = `jira-mcp:${new URL(baseUrl).host}`;
+      await fake.put(service, EMAIL, GOOD_TOKEN);
+      const env = { JIRA_BASE_URL: baseUrl, JIRA_EMAIL: EMAIL, JIRA_API_TOKEN_KEYCHAIN: service };
+      await writeFile(
+        path.join(dir, ".mcp.json"),
+        JSON.stringify({ mcpServers: { one: { command: "x", env }, two: { command: "x", env } } })
+      );
+
+      const removed = await wizard(dir, ["--remove", "one"], ["y"], fake.env);
+
+      assert.match(removed.stdout, /Removed one/);
+      assert.doesNotMatch(removed.stdout, /Keychain\)\?/);
+      assert.equal(Object.keys(await fake.items()).length, 1);
+    });
+  });
+});
+
+test("the wizard tells a failed Keychain write from a success and leaves the config alone", async () => {
+  await withJira(async (baseUrl) => {
+    await withProject(async (dir) => {
+      // No `security` on PATH: the wizard must stop with an explanation instead of writing a token-less entry.
+      const answers = addAnswers(baseUrl, dir).slice(0, 6);
+      const result = await wizard(dir, ["--keychain"], answers, { PATH: await mkdtemp(path.join(dir, "empty-")) });
+
+      assert.equal(result.code, 1);
+      assert.match(result.stdout, /`security` tool was not found/);
+      await assert.rejects(readFile(path.join(dir, ".mcp.json")), { code: "ENOENT" });
     });
   });
 });
