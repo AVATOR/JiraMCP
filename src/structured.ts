@@ -88,7 +88,7 @@ export const issueOutput = {
   links: z.array(z.object({ relation: str, issue: issueRef })),
   subtasks: z.array(issueRef),
   attachments: z.array(z.object({ id: str, filename: str, mimeType: str, size: num })),
-  customFields: z.record(z.string())
+  customFields: z.record(z.string(), z.string())
 };
 
 /**
@@ -171,7 +171,7 @@ export const searchOutput = {
       priority: str,
       assignee: str,
       updated: str,
-      fields: z.record(z.string())
+      fields: z.record(z.string(), z.string())
     })
   ),
   nextPageToken: str,
