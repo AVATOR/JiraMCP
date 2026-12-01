@@ -360,14 +360,12 @@ test("jira_download_attachment resolves a relative output path inside the downlo
   assert.deepEqual(await readFile(path.join(downloadDir, "nested", "shot.png")), PNG);
 });
 
-test("jira_download_attachment accepts directories listed in JIRA_ATTACHMENT_ROOTS", async (t) => {
+test("jira_download_attachment accepts the extra directories it was configured with", async (t) => {
   const extra = await mkdtemp(path.join(os.tmpdir(), "jira-mcp-root-"));
-  process.env.JIRA_ATTACHMENT_ROOTS = extra;
   t.after(async () => {
-    delete process.env.JIRA_ATTACHMENT_ROOTS;
     await rm(extra, { recursive: true, force: true });
   });
-  const { client } = await connect(attachmentRoutes({}));
+  const { client } = await connect(attachmentRoutes({}), {}, { limits: { attachmentRoots: [extra] } });
 
   const { result } = await call(client, "jira_download_attachment", {
     attachmentId: "10",
@@ -911,12 +909,9 @@ test("issueCacheTtlMs 0 sends every read to Jira", async () => {
   assert.equal(calls.length, 2);
 });
 
-test("long Markdown results are cut by JIRA_MAX_RESPONSE_CHARS, raw JSON is not", async () => {
-  const previous = process.env.JIRA_MAX_RESPONSE_CHARS;
-  process.env.JIRA_MAX_RESPONSE_CHARS = "500";
-
-  try {
-    const { client } = await connect({
+test("long Markdown results are cut at the configured size cap, raw JSON is not", async () => {
+  const { client } = await connect(
+    {
       "/rest/api/3/search/jql": () =>
         json({
           issues: Array.from({ length: 40 }, (_, i) => ({
@@ -924,22 +919,18 @@ test("long Markdown results are cut by JIRA_MAX_RESPONSE_CHARS, raw JSON is not"
             fields: { summary: `A fairly long summary to fill the table row number ${i + 1}` }
           }))
         })
-    });
+    },
+    {},
+    { limits: { maxResponseChars: 500 } }
+  );
 
-    const markdown = await call(client, "jira_search_issues", { jql: "project = ABC" });
-    assert.match(markdown.text, /\[Truncated: showing \d+ of \d+ characters/);
-    assert.match(markdown.text, /untrusted data/);
-    assert.ok(markdown.text.length < 1200);
+  const markdown = await call(client, "jira_search_issues", { jql: "project = ABC" });
+  assert.match(markdown.text, /\[Truncated: showing \d+ of \d+ characters/);
+  assert.match(markdown.text, /untrusted data/);
+  assert.ok(markdown.text.length < 1200);
 
-    const raw = await call(client, "jira_search_issues", { jql: "project = ABC", raw: true });
-    assert.equal(JSON.parse(raw.text).issues.length, 40);
-  } finally {
-    if (previous === undefined) {
-      delete process.env.JIRA_MAX_RESPONSE_CHARS;
-    } else {
-      process.env.JIRA_MAX_RESPONSE_CHARS = previous;
-    }
-  }
+  const raw = await call(client, "jira_search_issues", { jql: "project = ABC", raw: true });
+  assert.equal(JSON.parse(raw.text).issues.length, 40);
 });
 
 test("structuredContent of an issue with a huge description is cut like the Markdown, but not in raw mode", async () => {

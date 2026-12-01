@@ -1,3 +1,4 @@
+import { limitsOf } from "../limits.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { mkdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import os from "node:os";
@@ -21,19 +22,6 @@ const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
  */
 export function sanitizeFileName(name: string): string {
   return name.replace(/[^\w.-]+/g, "_").slice(0, 100) || "attachment";
-}
-
-/**
- * Extra directories downloads may be saved into, from JIRA_ATTACHMENT_ROOTS (separated like PATH).
- *
- * @returns Absolute directory paths; empty when the variable is not set.
- */
-function allowedRoots(): string[] {
-  return (process.env.JIRA_ATTACHMENT_ROOTS ?? "")
-    .split(path.delimiter)
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => path.resolve(entry.replace(/^~(?=$|[\\/])/, os.homedir())));
 }
 
 /**
@@ -99,7 +87,7 @@ async function assertInsideRoots(target: string, roots: string[], subject = "out
  */
 async function saveDownload(
   file: { mimeType?: string; id: string; filename?: string },
-  options: { downloadDir: string; outputPath?: string; inline?: boolean },
+  options: { downloadDir: string; roots: string[]; outputPath?: string; inline?: boolean },
   download: (target: string, overwrite: boolean) => Promise<{ bytes: number; mimeType: string }>
 ) {
   const { id, filename } = file;
@@ -107,7 +95,7 @@ async function saveDownload(
   let target = path.join(options.downloadDir, fileName);
 
   if (options.outputPath) {
-    const roots = [options.downloadDir, ...allowedRoots()];
+    const roots = [options.downloadDir, ...options.roots];
     const resolved = path.resolve(options.downloadDir, options.outputPath.replace(/^~(?=$|[\\/])/, os.homedir()));
     const isDir = await stat(resolved).then(
       (entry) => entry.isDirectory(),
@@ -221,7 +209,7 @@ export function registerAttachmentTools(
 
       return saveDownload(
         { mimeType: meta?.mimeType, id: attachmentId, filename: meta?.filename },
-        { downloadDir, outputPath, inline },
+        { downloadDir, roots: limitsOf(server).attachmentRoots, outputPath, inline },
         (target, overwrite) => jira.downloadAttachment(attachmentId, target, overwrite)
       );
     }
@@ -253,7 +241,7 @@ export function registerAttachmentTools(
 
       return saveDownload(
         { mimeType: meta?.mediaType, id: attachmentId, filename: meta?.title },
-        { downloadDir, outputPath, inline },
+        { downloadDir, roots: limitsOf(server).attachmentRoots, outputPath, inline },
         (target, overwrite) => confluence.downloadAttachment(meta, target, overwrite)
       );
     }

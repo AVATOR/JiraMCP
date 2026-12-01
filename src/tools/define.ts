@@ -1,3 +1,4 @@
+import { limitsOf } from "../limits.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { z } from "zod";
 import { respond } from "../results.js";
@@ -49,7 +50,12 @@ export function defineReadTool<Shape extends z.ZodRawShape>(server: McpServer, s
     async (args) => {
       const input = args as z.infer<z.ZodObject<Shape>> & { raw?: boolean };
       const { data, render, structured, untrusted, customFields } = await spec.run(input);
-      return respond(input.raw, data, () => render(), { untrusted, customFields, structured });
+      return respond(input.raw, data, () => render(), {
+        untrusted,
+        customFields,
+        structured,
+        maxChars: limitsOf(server).maxResponseChars
+      });
     }
   );
 }

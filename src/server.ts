@@ -7,6 +7,7 @@ import { ISSUE_CACHE_TTL_MS, ReferenceCache } from "./cache.js";
 import { ConfluenceClient } from "./confluence-client.js";
 import { AtlassianHttp } from "./http.js";
 import { JiraClient } from "./jira-client.js";
+import { DEFAULT_MAX_RESPONSE_CHARS, setLimits, type ServerLimits } from "./limits.js";
 import type { Metrics } from "./metrics.js";
 import { registerPrompts, registerResources } from "./resources.js";
 import { registerAttachmentTools } from "./tools/attachments.js";
@@ -15,9 +16,6 @@ import { registerLinkTools } from "./tools/links.js";
 import { registerContextTools } from "./tools/context.js";
 import { registerJiraTools } from "./tools/jira.js";
 import type { JiraClientConfig } from "./types.js";
-
-export { parseCustomFields } from "./config.js";
-export type { JiraClientConfig } from "./types.js";
 
 export const projectRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -32,6 +30,8 @@ export type ServerDeps = {
   cacheTtlMs?: number;
   // Lifetime of cached issue and comment reads; 0 disables the cache (default 30 s).
   issueCacheTtlMs?: number;
+  // Size cap of Markdown results and extra download directories; see ServerLimits and loadConfig.
+  limits?: Partial<ServerLimits>;
   // Caches shared between servers, for a transport that creates one server per request.
   caches?: ServerCaches;
   // Register the attachment download tools (they write to the server's disk); default true.
@@ -74,8 +74,7 @@ export function createServer(config: JiraClientConfig, deps: ServerDeps = {}): M
   const caches = deps.caches ?? createCaches(deps);
   const jira = new JiraClient(http, caches.reference, config, caches.issue);
   const confluence = new ConfluenceClient(http, caches.reference, config.allowedSpaces, caches.issue);
-  const downloadDir =
-    deps.downloadDir ?? (process.env.JIRA_ATTACHMENT_DIR?.trim() || path.join(os.tmpdir(), "jira-attachments"));
+  const downloadDir = deps.downloadDir ?? path.join(os.tmpdir(), "jira-attachments");
 
   const server = new McpServer(
     { name: "jira-readonly", version: packageVersion },
@@ -87,6 +86,10 @@ export function createServer(config: JiraClientConfig, deps: ServerDeps = {}): M
     }
   );
 
+  setLimits(server, {
+    maxResponseChars: deps.limits?.maxResponseChars ?? DEFAULT_MAX_RESPONSE_CHARS,
+    attachmentRoots: deps.limits?.attachmentRoots ?? []
+  });
   registerJiraTools(server, jira);
   registerConfluenceTools(server, confluence);
   registerLinkTools(server, jira, confluence);

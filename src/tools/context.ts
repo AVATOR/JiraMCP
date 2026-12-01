@@ -1,3 +1,4 @@
+import { limitsOf } from "../limits.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
@@ -240,7 +241,11 @@ export function registerContextTools(server: McpServer, jira: JiraClient, conflu
     },
     async (options) => {
       const { text, structured } = await gatherIssueContext(jira, confluence, options);
-      return { ...toMarkdownResult(text), structuredContent: { ...capStructured(structured), untrusted: true } };
+      const { maxResponseChars } = limitsOf(server);
+      return {
+        ...toMarkdownResult(text, { maxChars: maxResponseChars }),
+        structuredContent: { ...capStructured(structured, maxResponseChars), untrusted: true }
+      };
     }
   );
 }
