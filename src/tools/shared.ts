@@ -18,7 +18,7 @@ export function limitParam(max: number, fallback: number, noun: string) {
   return z.number().int().min(1).max(max).optional().describe(`Max ${noun} to return (default ${fallback}).`);
 }
 
-export const rawFlag = z.boolean().optional().describe("Return the unprocessed Jira JSON (debugging only; large).");
+export const rawFlag = z.boolean().optional().describe("Return the unprocessed JSON (debugging only; large).");
 export const nextPageTokenParam = z
   .string()
   .optional()

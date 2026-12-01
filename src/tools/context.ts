@@ -10,16 +10,7 @@ import {
 } from "../compact/index.js";
 import type { ConfluenceClient } from "../confluence-client.js";
 import type { JiraClient } from "../jira-client.js";
-import {
-  changelogData,
-  changelogOutput,
-  commentsData,
-  commentsOutput,
-  issueData,
-  issueOutput,
-  remoteLinksData,
-  remoteLinksOutput
-} from "../structured.js";
+import { changelogData, commentsData, issueData, remoteLinksData } from "../structured.js";
 import { storageToMarkdown } from "../storage.js";
 import { capStructured, toMarkdownResult } from "../results.js";
 import { issueKeyParam, READ_ONLY_ANNOTATIONS } from "./shared.js";
@@ -30,12 +21,16 @@ const PAGE_EXCERPT_CHARS = 700;
 const LARGE_PAGE_CHARS = 40_000;
 const EXCERPT_SOURCE_CHARS = 20_000;
 
+// The sections have the shape of the single-purpose tools' structuredContent; they are not spelled out
+// again here, which would more than double the size of this tool's schema in every tools/list answer.
+const section = (tool: string) => z.record(z.string(), z.unknown()).describe(`Same shape as the result of ${tool}.`);
+
 const contextOutput = {
   untrusted: z.boolean().optional(),
-  issue: z.object(issueOutput),
-  comments: z.object(commentsOutput).optional(),
-  history: z.object(changelogOutput).optional(),
-  remoteLinks: z.object(remoteLinksOutput).optional(),
+  issue: section("jira_get_issue"),
+  comments: section("jira_get_comments").optional(),
+  history: section("jira_get_changelog").optional(),
+  remoteLinks: section("jira_get_remote_links").optional(),
   pages: z
     .array(z.object({ id: z.string(), title: z.string().optional(), url: z.string().optional(), excerpt: z.string() }))
     .optional(),

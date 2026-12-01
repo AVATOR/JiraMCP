@@ -56,6 +56,20 @@ test("lists every tool with an input schema", async () => {
   }
 });
 
+test("the tools/list answer stays compact: no per-tool explanation of the untrusted flag, no nested section schemas", async () => {
+  const { client } = await connect({});
+  const { tools } = await client.listTools();
+
+  assert.ok(JSON.stringify({ tools }).length < 54_000, `tools/list is ${JSON.stringify({ tools }).length} bytes`);
+  for (const tool of tools) {
+    const untrusted = (tool.outputSchema?.properties as Record<string, { description?: string }>).untrusted;
+    assert.equal(untrusted?.description, undefined, tool.name);
+  }
+
+  const context = tools.find((tool) => tool.name === "jira_get_issue_context")!;
+  assert.ok(JSON.stringify(context.outputSchema).length < 1500);
+});
+
 test("custom fields are announced in the jira_get_issue description", async () => {
   const { client } = await connect({}, { customFields: [{ id: "customfield_1", alias: "impact" }] });
   const { tools } = await client.listTools();
