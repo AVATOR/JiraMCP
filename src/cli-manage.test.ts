@@ -32,7 +32,7 @@ test("findEntries lists server entries with Jira credentials and skips the rest 
     await writeFile(path.join(dir, ".cursor", "mcp.json"), "{nope");
     const errors: string[] = [];
 
-    const found = await findEntries(dir, (message) => errors.push(message));
+    const found = await findEntries(dir, (message) => errors.push(message), dir);
 
     assert.deepEqual(
       found.map((entry) => [entry.target.id, entry.name, entry.baseUrl, entry.email]),
@@ -45,7 +45,7 @@ test("findEntries lists server entries with Jira credentials and skips the rest 
 
 test("checkToken tells a working token from a rejected one and from an unreachable site", async () => {
   await withProject({ jira: jiraEntry("t1") }, async (dir) => {
-    const [entry] = await findEntries(dir);
+    const [entry] = await findEntries(dir, undefined, dir);
     const seen: { url: string; auth: string }[] = [];
     const answer = (status: number) =>
       ((url: string, init: RequestInit) => {
@@ -69,7 +69,7 @@ test("checkToken tells a working token from a rejected one and from an unreachab
 
 test("removeEntry deletes only the named server and keeps the rest of the file", async () => {
   await withProject({ jira: jiraEntry("t1"), keep: { command: "x" } }, async (dir, file) => {
-    const [entry] = await findEntries(dir);
+    const [entry] = await findEntries(dir, undefined, dir);
 
     assert.equal(await removeEntry(entry), true);
     assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { other: 1, mcpServers: { keep: { command: "x" } } });

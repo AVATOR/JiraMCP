@@ -1,6 +1,7 @@
 // `jira-mcp-add --list` and `--remove`: inspecting and cleaning up entries the wizard wrote.
 
 import { writeFile } from "node:fs/promises";
+import os from "node:os";
 import { basicAuthHeader } from "../auth.js";
 import { getIn, readJson, targets, type ConfigTarget } from "./config-files.js";
 import { confirm, log, select } from "./prompt.js";
@@ -21,12 +22,17 @@ export type TokenStatus = { state: "ok" | "invalid" | "unreachable"; detail: str
  *
  * @param cwd Project directory that holds the project-level config files.
  * @param onError Called with a message for each unreadable file.
+ * @param home Home directory that holds the global config; tests pass a temporary one.
  * @returns Entries that carry Jira credentials in their env.
  */
-export async function findEntries(cwd: string, onError: (message: string) => void = () => undefined) {
+export async function findEntries(
+  cwd: string,
+  onError: (message: string) => void = () => undefined,
+  home: string = os.homedir()
+) {
   const found: FoundEntry[] = [];
 
-  for (const target of targets(cwd)) {
+  for (const target of targets(cwd, home)) {
     let servers: Record<string, unknown>;
 
     try {
