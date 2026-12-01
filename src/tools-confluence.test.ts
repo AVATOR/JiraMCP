@@ -451,3 +451,36 @@ test("structuredContent of a huge page is cut like the Markdown, but not in raw 
   assert.ok(raw.result.structuredContent.body.length > 200_000);
   assert.doesNotMatch(raw.result.structuredContent.body, /\[Truncated/);
 });
+
+test("loadPageIssues and formatPageIssues work on plain clients and quote the looked-up keys", async () => {
+  const { loadPageIssues, formatPageIssues } = await import("./tools/links.js");
+  const jqls: string[] = [];
+  const jira = {
+    getProjects: () => Promise.resolve([{ key: "ABC" }]),
+    searchIssues: ({ jql }: { jql: string }) => {
+      jqls.push(jql);
+      return Promise.resolve({ issues: [{ key: "ABC-1", fields: { summary: "One", status: { name: "Done" } } }] });
+    }
+  };
+  const confluence = {
+    getPage: () => Promise.resolve({ id: "7", title: "Notes", body: { storage: { value: "<p>ABC-1 and ABC-2</p>" } } })
+  };
+
+  const { data, found } = await loadPageIssues(jira as never, confluence as never, "7");
+
+  assert.deepEqual(jqls, ['key in ("ABC-1", "ABC-2")']);
+  assert.equal(found, 2);
+  assert.deepEqual(data.unresolved, ["ABC-2"]);
+  assert.equal(
+    formatPageIssues(data, found),
+    [
+      "Notes (7) — 2 Jira issues referenced",
+      "",
+      "| Key | Summary | Status |",
+      "|---|---|---|",
+      "| ABC-1 | One | Done |",
+      "",
+      "Not found or not readable: ABC-2"
+    ].join("\n")
+  );
+});

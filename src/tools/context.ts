@@ -22,7 +22,7 @@ import {
 } from "../structured.js";
 import { storageToMarkdown } from "../storage.js";
 import { capStructured, toMarkdownResult } from "../results.js";
-import { READ_ONLY_ANNOTATIONS } from "./shared.js";
+import { issueKeyParam, READ_ONLY_ANNOTATIONS } from "./shared.js";
 
 const SECTIONS = ["comments", "history", "links", "pages"] as const;
 const PAGE_EXCERPT_CHARS = 700;
@@ -231,7 +231,7 @@ export function registerContextTools(server: McpServer, jira: JiraClient, conflu
       annotations: READ_ONLY_ANNOTATIONS,
       outputSchema: contextOutput,
       inputSchema: {
-        issueKey: z.string().min(2),
+        issueKey: issueKeyParam,
         include: z
           .array(z.enum(SECTIONS))
           .optional()
