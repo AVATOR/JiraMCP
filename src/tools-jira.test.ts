@@ -1,7 +1,7 @@
 // End-to-end tests of the Jira tools (and the cross-cutting result format) through an in-memory MCP client.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BASE_URL, call, connect, downloadDir, json } from "./test-support.js";
@@ -271,6 +271,35 @@ test("jira_download_attachment saves the file and inlines images", async () => {
   assert.deepEqual(await readFile(target), PNG);
   assert.equal(result.content[1].type, "image");
   assert.equal(result.content[1].data, PNG.toString("base64"));
+});
+
+test("attachment ids that are not plain ids are refused before any request", async () => {
+  const { client, calls } = await connect(attachmentRoutes({}));
+
+  for (const attachmentId of ["../../x", "..", "10/../11", "a b"]) {
+    const jira = await call(client, "jira_download_attachment", { attachmentId });
+    assert.equal(jira.result.isError, true, attachmentId);
+    assert.match(jira.text, /Invalid attachmentId/);
+
+    const confluence = await call(client, "confluence_download_attachment", { attachmentId });
+    assert.equal(confluence.result.isError, true, attachmentId);
+    assert.match(confluence.text, /Invalid attachmentId/);
+  }
+
+  assert.equal(calls.length, 0);
+});
+
+test("a symlink planted at the default download target is not followed out of the directory", async (t) => {
+  const outside = await mkdtemp(path.join(os.tmpdir(), "jira-mcp-outside-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await symlink(path.join(outside, "victim.png"), path.join(downloadDir, "10-my_shot.png"));
+  const { client } = await connect(attachmentRoutes({}));
+
+  const { result, text } = await call(client, "jira_download_attachment", { attachmentId: "10" });
+
+  assert.equal(result.isError, true);
+  assert.match(text, /must be inside the download directory/);
+  await assert.rejects(readFile(path.join(outside, "victim.png")));
 });
 
 test("jira_download_attachment with inline:false returns only text", async () => {

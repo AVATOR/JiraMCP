@@ -1,10 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { mkdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { ConfluenceClient } from "../confluence-client.js";
 import { MAX_DOWNLOAD_BYTES } from "../http.js";
+import { safePathId } from "../ids.js";
 import type { JiraClient } from "../jira-client.js";
 import { downloadOutput } from "../structured.js";
 import { READ_ONLY_ANNOTATIONS } from "./shared.js";
@@ -37,17 +38,25 @@ function allowedRoots(): string[] {
 
 /**
  * Resolves symlinks in the deepest part of a path that exists, so a link cannot lead out of a root.
+ * A dangling link is followed too, because opening it for writing would create its target.
  *
  * @param target Absolute path that may not exist yet.
+ * @param hops How many dangling links were already followed.
  * @returns The path with its existing ancestors resolved.
  */
-async function realPathOfExisting(target: string): Promise<string> {
+async function realPathOfExisting(target: string, hops = 0): Promise<string> {
   const missing: string[] = [];
   let current = target;
   for (;;) {
     try {
       return path.join(await realpath(current), ...missing.reverse());
     } catch {
+      const link = await readlink(current).catch(() => undefined);
+      if (link !== undefined && hops < 16) {
+        const destination = path.resolve(path.dirname(current), link);
+        return realPathOfExisting(path.join(destination, ...missing.reverse()), hops + 1);
+      }
+
       const parent = path.dirname(current);
       if (parent === current) {
         return target;
@@ -64,8 +73,9 @@ async function realPathOfExisting(target: string): Promise<string> {
  *
  * @param target Absolute path the file would be written to.
  * @param roots Directories saving is allowed in.
+ * @param subject What is being checked, used in the error message.
  */
-async function assertInsideRoots(target: string, roots: string[]) {
+async function assertInsideRoots(target: string, roots: string[], subject = "outputPath") {
   const real = await realPathOfExisting(target);
   for (const root of roots) {
     const relative = path.relative(await realPathOfExisting(root), real);
@@ -75,7 +85,7 @@ async function assertInsideRoots(target: string, roots: string[]) {
   }
 
   throw new Error(
-    `outputPath must be inside the download directory (${roots[0]}) or a directory listed in JIRA_ATTACHMENT_ROOTS`
+    `${subject} must be inside the download directory (${roots[0]}) or a directory listed in JIRA_ATTACHMENT_ROOTS`
   );
 }
 
@@ -93,7 +103,7 @@ async function saveDownload(
   download: (target: string, overwrite: boolean) => Promise<{ bytes: number; mimeType: string }>
 ) {
   const { id, filename } = file;
-  const fileName = `${id}-${sanitizeFileName(filename ?? id)}`;
+  const fileName = `${safePathId("attachmentId", id)}-${sanitizeFileName(filename ?? id)}`;
   let target = path.join(options.downloadDir, fileName);
 
   if (options.outputPath) {
@@ -105,6 +115,9 @@ async function saveDownload(
     );
     target = isDir ? path.join(resolved, fileName) : resolved;
     await assertInsideRoots(target, roots);
+  } else {
+    // The default location gets the same containment check, so a planted symlink cannot lead out of it.
+    await assertInsideRoots(target, [options.downloadDir], "The download target");
   }
 
   await mkdir(path.dirname(target), { recursive: true });
@@ -183,7 +196,8 @@ export function registerAttachmentTools(
         inline: inlineParam
       }
     },
-    async ({ attachmentId, issueKey, outputPath, inline }) => {
+    async ({ attachmentId: rawId, issueKey, outputPath, inline }) => {
+      const attachmentId = safePathId("attachmentId", rawId);
       if (jira.allowedProjects) {
         if (!issueKey) {
           throw new Error("issueKey is required because the server restricts projects (JIRA_ALLOWED_PROJECTS)");
@@ -224,7 +238,8 @@ export function registerAttachmentTools(
         inline: inlineParam
       }
     },
-    async ({ attachmentId, outputPath, inline }) => {
+    async ({ attachmentId: rawId, outputPath, inline }) => {
+      const attachmentId = safePathId("attachmentId", rawId);
       const meta = await confluence.getAttachmentMeta(attachmentId);
       if (Number(meta?.fileSize) > MAX_DOWNLOAD_BYTES) {
         throw new Error(
