@@ -91,16 +91,16 @@ test("without JIRA_API_TOKEN the token is read from the Keychain item, and a mis
     const keychain = {
       ...fake.env,
       JIRA_API_TOKEN: "",
-      JIRA_API_TOKEN_KEYCHAIN: "jira-mcp:example",
+      JIRA_API_TOKEN_KEYCHAIN: "jira-mcp:example.atlassian.net",
       MCP_TRANSPORT: "http",
       MCP_HTTP_PORT: "0"
     };
 
     const missing = await run(keychain);
     assert.equal(missing.code, 1);
-    assert.match(missing.stderr, /service "jira-mcp:example", account "me@example\.com"/);
+    assert.match(missing.stderr, /service "jira-mcp:example.atlassian.net", account "me@example\.com"/);
 
-    await fake.put("jira-mcp:example", "me@example.com", "from-keychain");
+    await fake.put("jira-mcp:example.atlassian.net", "me@example.com", "from-keychain");
     const started = await run(keychain, /listening on/);
     assert.match(started.stderr, /listening on/);
 

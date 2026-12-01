@@ -2,8 +2,8 @@
 
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
-import { basicAuthHeader } from "../auth.js";
-import { deleteKeychainToken, readKeychainToken } from "../keychain.js";
+import { baseUrlProblem, basicAuthHeader } from "../auth.js";
+import { deleteKeychainToken, keychainServiceProblem, readKeychainToken } from "../keychain.js";
 import { getIn, readJson, targets, type ConfigTarget } from "./config-files.js";
 import { confirm, log, select } from "./prompt.js";
 
@@ -84,6 +84,18 @@ export async function checkToken(
   fetchImpl: typeof fetch = fetch,
   readToken: typeof readKeychainToken = readKeychainToken
 ): Promise<TokenStatus> {
+  // The entry comes from a file that may have been cloned with a repository: never send a
+  // credential over plain http, and never read a Keychain item that does not belong to the site.
+  const problem =
+    baseUrlProblem(entry.baseUrl) ??
+    (!entry.apiToken && entry.keychainService
+      ? keychainServiceProblem(entry.keychainService, entry.baseUrl)
+      : undefined);
+
+  if (problem) {
+    return { state: "unreachable", detail: `not checked: ${problem}` };
+  }
+
   try {
     const apiToken =
       entry.apiToken || !entry.keychainService ? entry.apiToken : await readToken(entry.keychainService, entry.email);

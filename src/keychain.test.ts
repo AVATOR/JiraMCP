@@ -8,6 +8,7 @@ import {
   deleteKeychainToken,
   keychainServiceFor,
   readKeychainToken,
+  keychainServiceProblem,
   resolveApiToken,
   storeKeychainToken
 } from "./keychain.js";
@@ -118,9 +119,36 @@ test("JIRA_API_TOKEN wins; otherwise the Keychain is read with the email as acco
   assert.equal(await resolveApiToken({ JIRA_API_TOKEN: " plain ", JIRA_API_TOKEN_KEYCHAIN: "svc" }, read), "plain");
   assert.deepEqual(reads, []);
 
-  const env = { JIRA_EMAIL: "me@x.com", JIRA_API_TOKEN: " ", JIRA_API_TOKEN_KEYCHAIN: " svc " };
+  const env = {
+    JIRA_BASE_URL: "https://corp.atlassian.net",
+    JIRA_EMAIL: "me@x.com",
+    JIRA_API_TOKEN: " ",
+    JIRA_API_TOKEN_KEYCHAIN: " jira-mcp:corp.atlassian.net "
+  };
   assert.equal(await resolveApiToken(env, read), "from-keychain");
-  assert.deepEqual(reads, [["svc", "me@x.com"]]);
+  assert.deepEqual(reads, [["jira-mcp:corp.atlassian.net", "me@x.com"]]);
+});
+
+test("a Keychain item that does not belong to the site is never read", async () => {
+  const reads: string[] = [];
+  const read = (service: string) => {
+    reads.push(service);
+    return Promise.resolve("secret");
+  };
+  const env = { JIRA_EMAIL: "me@x.com", JIRA_BASE_URL: "https://evil.example.com" };
+
+  // Another site's item, an unrelated Keychain item, and a missing base URL.
+  await assert.rejects(
+    resolveApiToken({ ...env, JIRA_API_TOKEN_KEYCHAIN: "jira-mcp:corp.atlassian.net" }, read),
+    /does not belong to https:\/\/evil\.example\.com/
+  );
+  await assert.rejects(resolveApiToken({ ...env, JIRA_API_TOKEN_KEYCHAIN: "Chrome Safe Storage" }, read), /Refusing/);
+  await assert.rejects(
+    resolveApiToken({ JIRA_EMAIL: "me@x.com", JIRA_API_TOKEN_KEYCHAIN: "jira-mcp:x" }, read),
+    /JIRA_BASE_URL is required/
+  );
+  assert.deepEqual(reads, []);
+  assert.equal(keychainServiceProblem("jira-mcp:corp.atlassian.net", "https://corp.atlassian.net/"), undefined);
 });
 
 test("with neither a token nor a Keychain item configured the error names both variables", async () => {

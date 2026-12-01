@@ -67,6 +67,41 @@ test("checkToken tells a working token from a rejected one and from an unreachab
   });
 });
 
+test("checkToken sends nothing over plain http and reads only the Keychain item of the site", async () => {
+  const sent: string[] = [];
+  const fetchImpl = ((url: string) => {
+    sent.push(url);
+    return Promise.resolve(new Response("{}", { status: 200 }));
+  }) as unknown as typeof fetch;
+  const reads: string[] = [];
+  const read = (service: string) => {
+    reads.push(service);
+    return Promise.resolve("secret");
+  };
+  const entry = (baseUrl: string, keychainService?: string) => ({
+    target: { id: "claude-project", file: "x", pathInFile: ["mcpServers"] } as never,
+    name: "jira",
+    baseUrl,
+    email: "me@x.com",
+    apiToken: "",
+    keychainService
+  });
+
+  // A cloned repository's config pointing a real Keychain item at its own server.
+  const foreign = await checkToken(entry("https://evil.example", "jira-mcp:corp.atlassian.net"), fetchImpl, read);
+  const plain = await checkToken(entry("http://corp.atlassian.net", "jira-mcp:corp.atlassian.net"), fetchImpl, read);
+
+  assert.equal(foreign.state, "unreachable");
+  assert.match(foreign.detail, /does not belong to https:\/\/evil\.example/);
+  assert.equal(plain.state, "unreachable");
+  assert.match(plain.detail, /must use https/);
+  assert.deepEqual([sent, reads], [[], []]);
+
+  const own = await checkToken(entry("https://corp.atlassian.net", "jira-mcp:corp.atlassian.net"), fetchImpl, read);
+  assert.equal(own.state, "ok");
+  assert.deepEqual(reads, ["jira-mcp:corp.atlassian.net"]);
+});
+
 test("removeEntry deletes only the named server and keeps the rest of the file", async () => {
   await withProject({ jira: jiraEntry("t1"), keep: { command: "x" } }, async (dir, file) => {
     const [entry] = await findEntries(dir, undefined, dir);
