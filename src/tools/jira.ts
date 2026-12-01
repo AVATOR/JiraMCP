@@ -61,7 +61,8 @@ import {
   worklogsData,
   worklogsOutput
 } from "../structured.js";
-import { limitParam, matchesQuery, nextPageTokenParam, rawFlag, READ_ONLY_ANNOTATIONS, respond } from "./shared.js";
+import { respond } from "../results.js";
+import { limitParam, matchesQuery, nextPageTokenParam, rawFlag, READ_ONLY_ANNOTATIONS } from "./shared.js";
 
 /**
  * Registers the read-only Jira tools.

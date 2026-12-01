@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { jqlString, parseCustomFields, retryDelayMs, sanitizeFileName } from "./server.js";
+import { parseCustomFields } from "./config.js";
+import { retryDelayMs } from "./http.js";
+import { jqlString } from "./query.js";
+import { sanitizeFileName } from "./tools/attachments.js";
 
 test("jqlString quotes and escapes backslashes and quotes", () => {
   assert.equal(jqlString("ABC"), '"ABC"');
@@ -38,7 +41,7 @@ test("retryDelayMs honours Retry-After seconds and dates, else backs off", () =>
 });
 
 test("truncateMarkdown cuts at a line, closes an open code fence and points at narrower requests", async () => {
-  const { truncateMarkdown } = await import("./tools/shared.js");
+  const { truncateMarkdown } = await import("./results.js");
   const text = ["intro", "```", ...Array.from({ length: 50 }, (_, i) => `line ${i}`), "```"].join("\n");
 
   assert.equal(truncateMarkdown(text, 0), text);

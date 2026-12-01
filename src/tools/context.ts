@@ -1,9 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { formatChangelog, formatComments, formatIssue, formatRemoteLinks } from "../compact/index.js";
+import { clip, formatChangelog, formatComments, formatIssue, formatRemoteLinks } from "../compact/index.js";
 import type { ConfluenceClient } from "../confluence-client.js";
 import type { JiraClient } from "../jira-client.js";
-import { clip } from "../compact/common.js";
 import { storageToMarkdown } from "../storage.js";
 import {
   changelogData,
@@ -16,7 +15,8 @@ import {
   remoteLinksOutput
 } from "../structured.js";
 import type { JiraIssue } from "../types.js";
-import { READ_ONLY_ANNOTATIONS, toMarkdownResult } from "./shared.js";
+import { toMarkdownResult } from "../results.js";
+import { READ_ONLY_ANNOTATIONS } from "./shared.js";
 
 const SECTIONS = ["comments", "history", "links", "pages"] as const;
 const PAGE_EXCERPT_CHARS = 700;

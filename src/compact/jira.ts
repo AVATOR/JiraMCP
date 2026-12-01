@@ -1,6 +1,7 @@
 // Renders Jira REST payloads as compact Markdown.
 
-import { adfToMarkdown, isAdf, type AdfOptions } from "../adf.js";
+import { adfToMarkdown } from "../adf.js";
+import { asList } from "../lists.js";
 import type {
   CustomFieldMapping,
   JiraAttachment,
@@ -23,7 +24,8 @@ import type {
   JiraUser,
   JiraWorklog
 } from "../types.js";
-import { clip, countLine, list, EXTRA_CELL_CHARS, fileSize, shortDate, table, userName } from "./common.js";
+import { clip, countLine, EXTRA_CELL_CHARS, fileSize, shortDate, table, userName } from "./common.js";
+import { commentBody, fieldValue } from "./content.js";
 
 export type CommentView = {
   issueKey: string;
@@ -50,58 +52,6 @@ function names(values: unknown): string {
 }
 
 /**
- * Primitives print as-is; anything else is serialized instead of becoming "[object Object]".
- *
- * @param value Any value.
- * @returns Text form of the value.
- */
-function scalar(value: unknown): string {
-  return typeof value === "object" && value !== null ? JSON.stringify(value) : String(value);
-}
-
-/**
- * Renders an arbitrary custom field value without dragging Jira metadata along.
- *
- * @param value Raw field value (ADF, array, object or scalar).
- * @param options ADF rendering options.
- * @returns Readable text, empty string for empty values.
- */
-export function fieldValue(value: unknown, options: AdfOptions = {}): string {
-  if (value === null || value === undefined || value === "") {
-    return "";
-  }
-
-  if (isAdf(value)) {
-    return adfToMarkdown(value, options);
-  }
-
-  if (Array.isArray(value)) {
-    return value
-      .map((entry) => fieldValue(entry, options))
-      .filter(Boolean)
-      .join(", ");
-  }
-
-  if (typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const label = record.displayName ?? record.value ?? record.name ?? record.key;
-    return label !== undefined ? scalar(label) : JSON.stringify(value);
-  }
-
-  return scalar(value);
-}
-
-/**
- * Renders a description or custom field in full, as Markdown text.
- *
- * @param value Raw field value.
- * @returns Readable text, empty string for empty values.
- */
-export function issueDescription(value: unknown): string {
-  return fieldValue(value, { full: true });
-}
-
-/**
  * Renders an issue as Markdown: metadata, links, subtasks, description and custom fields.
  *
  * @param issue Issue payload from /rest/api/3/issue.
@@ -121,7 +71,7 @@ export function formatIssue(issue: JiraIssue, customFields: CustomFieldMapping[]
     ["Reporter", userName(fields.reporter)],
     ["Project", fields.project?.key],
     ["Parent", fields.parent ? `${fields.parent.key} — ${fields.parent.fields?.summary ?? ""}` : ""],
-    ["Labels", list<string>(fields.labels).join(", ")],
+    ["Labels", asList<string>(fields.labels).join(", ")],
     ["Components", names(fields.components)],
     ["Fix versions", names(fields.fixVersions)],
     ["Due", fields.duedate ?? ""],
@@ -135,7 +85,7 @@ export function formatIssue(issue: JiraIssue, customFields: CustomFieldMapping[]
     }
   }
 
-  const links = list<JiraIssueLink>(fields.issuelinks).map((link) => {
+  const links = asList<JiraIssueLink>(fields.issuelinks).map((link) => {
     const [direction, target] = link.outwardIssue
       ? [link.type?.outward, link.outwardIssue]
       : [link.type?.inward, link.inwardIssue];
@@ -146,7 +96,7 @@ export function formatIssue(issue: JiraIssue, customFields: CustomFieldMapping[]
     lines.push("", "## Links", ...links);
   }
 
-  const subtasks = list<JiraIssueRef>(fields.subtasks).map(
+  const subtasks = asList<JiraIssueRef>(fields.subtasks).map(
     (subtask: JiraIssueRef) =>
       `- ${subtask.key} — ${subtask.fields?.summary ?? ""} [${subtask.fields?.status?.name ?? ""}]`
   );
@@ -158,7 +108,7 @@ export function formatIssue(issue: JiraIssue, customFields: CustomFieldMapping[]
   const description = fieldValue(fields.description, { full: true });
   lines.push("", "## Description", description || "_(empty)_");
 
-  const attachments = list<JiraAttachment>(fields.attachment);
+  const attachments = asList<JiraAttachment>(fields.attachment);
   if (attachments.length) {
     lines.push("", formatAttachments(attachments, issue.key ?? ""));
   }
@@ -206,22 +156,6 @@ export function formatAttachments(attachments: JiraAttachment[], issueKey: strin
 }
 
 /**
- * Cuts text to maxLength and points at full:true for the rest.
- *
- * @param text Text to shorten.
- * @param maxLength Characters to keep.
- * @param commentId Comment id shown in the hint for getting the full text.
- * @returns The text, or its start followed by a truncation note.
- */
-function truncate(text: string, maxLength: number, commentId: string): string {
-  if (text.length <= maxLength) {
-    return text;
-  }
-
-  return `${text.slice(0, maxLength)}\n… [truncated ${text.length - maxLength} chars; full:true, commentId:${commentId}]`;
-}
-
-/**
  * Renders one comment with its author, date and (possibly truncated) body.
  *
  * @param comment Comment payload.
@@ -235,23 +169,6 @@ export function formatComment(comment: JiraComment, view: Pick<CommentView, "max
   const header = `### ${shortDate(comment.created)} — ${userName(comment.author)}${edited} · id ${id}`;
 
   return `${header}\n${commentBody(comment, view).text}`;
-}
-
-/**
- * The body of a comment as Markdown, truncated like the Markdown view unless full.
- *
- * @param comment Comment payload.
- * @param view Truncation limit and the full flag.
- * @returns The text and whether it was cut.
- */
-export function commentBody(
-  comment: JiraComment,
-  view: Pick<CommentView, "maxLength" | "full">
-): { text: string; truncated: boolean } {
-  const id = String(comment.id);
-  const body = adfToMarkdown(comment.body, { full: view.full, commentId: id });
-  const truncated = !view.full && body.length > view.maxLength;
-  return { text: view.full ? body : truncate(body, view.maxLength, id), truncated };
 }
 
 /**
@@ -286,7 +203,7 @@ export function formatSearch(
   extraFields: string[] = [],
   customFields: CustomFieldMapping[] = []
 ): string {
-  const issues = list<JiraIssue>(result?.issues);
+  const issues = asList<JiraIssue>(result?.issues);
   const total =
     result?.total !== undefined
       ? ` of ${result.total}`

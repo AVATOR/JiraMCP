@@ -3,7 +3,7 @@ import { z } from "zod";
 import { formatConfluencePage, formatIssue } from "./compact/index.js";
 import type { ConfluenceClient } from "./confluence-client.js";
 import type { JiraClient } from "./jira-client.js";
-import { toMarkdownResult } from "./tools/shared.js";
+import { toMarkdownResult } from "./results.js";
 
 // A resource is read whole into the client's context, so a body is served in parts of at most this size;
 // each part names the URI of the next one (?offset=).

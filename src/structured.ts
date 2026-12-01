@@ -4,8 +4,8 @@
 
 import { z } from "zod";
 import { adfToMarkdown } from "./adf.js";
-import { list, shortDate } from "./compact/common.js";
-import { commentBody, issueDescription } from "./compact/jira.js";
+import { commentBody, issueDescription, shortDate } from "./compact/index.js";
+import { asList } from "./lists.js";
 import { nextCursor } from "./query.js";
 import { storageToMarkdown } from "./storage.js";
 import type {
@@ -132,22 +132,22 @@ export function issueData(
     reporter: person(fields.reporter),
     project: fields.project?.key,
     parent: fields.parent ? ref(fields.parent) : undefined,
-    labels: list<string>(fields.labels),
+    labels: asList<string>(fields.labels),
     components: names(fields.components),
     fixVersions: names(fields.fixVersions),
     due: fields.duedate ?? undefined,
     created: fields.created,
     updated: fields.updated,
     description: issueDescription(fields.description),
-    links: list<JiraIssueLink>(fields.issuelinks).map((link) => {
+    links: asList<JiraIssueLink>(fields.issuelinks).map((link) => {
       const outward = !!link.outwardIssue;
       return {
         relation: (outward ? link.type?.outward : link.type?.inward) ?? link.type?.name,
         issue: ref(outward ? link.outwardIssue : link.inwardIssue)
       };
     }),
-    subtasks: list<JiraIssueRef>(fields.subtasks).map(ref),
-    attachments: list<JiraAttachment>(fields.attachment).map((file) => ({
+    subtasks: asList<JiraIssueRef>(fields.subtasks).map(ref),
+    attachments: asList<JiraAttachment>(fields.attachment).map((file) => ({
       id: file.id === undefined ? undefined : String(file.id),
       filename: file.filename,
       mimeType: file.mimeType,
@@ -191,7 +191,7 @@ export function searchData(
   extraFields: string[] = [],
   customFields: CustomFieldMapping[] = []
 ): z.infer<z.ZodObject<typeof searchOutput>> {
-  const issues = list<JiraIssue>(result?.issues);
+  const issues = asList<JiraIssue>(result?.issues);
   const more = result?.nextPageToken && result?.isLast !== true;
 
   return {
@@ -274,7 +274,7 @@ export const attachmentsOutput = {
  */
 export function attachmentsData(attachments: JiraAttachment[]): z.infer<z.ZodObject<typeof attachmentsOutput>> {
   return {
-    attachments: list<JiraAttachment>(attachments).map((file) => ({
+    attachments: asList<JiraAttachment>(attachments).map((file) => ({
       id: file.id === undefined ? undefined : String(file.id),
       filename: file.filename,
       mimeType: file.mimeType,

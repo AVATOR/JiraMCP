@@ -36,7 +36,8 @@ import {
 import { diffLines, formatDiff } from "../diff.js";
 import { nextCursor } from "../query.js";
 import { storageToMarkdown } from "../storage.js";
-import { limitParam, matchesQuery, rawFlag, READ_ONLY_ANNOTATIONS, respond } from "./shared.js";
+import { respond } from "../results.js";
+import { limitParam, matchesQuery, rawFlag, READ_ONLY_ANNOTATIONS } from "./shared.js";
 
 /**
  * Registers the read-only Confluence tools.

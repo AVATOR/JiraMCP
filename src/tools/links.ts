@@ -1,9 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { table } from "../compact/common.js";
+import { table } from "../compact/index.js";
 import type { ConfluenceClient } from "../confluence-client.js";
 import type { JiraClient } from "../jira-client.js";
-import { READ_ONLY_ANNOTATIONS, rawFlag, respond } from "./shared.js";
+import { respond } from "../results.js";
+import { READ_ONLY_ANNOTATIONS, rawFlag } from "./shared.js";
 
 const ISSUE_KEY = "[A-Z][A-Z0-9_]+-\\d+";
 const MAX_PAGE_ISSUES = 50;

@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { ReferenceCache } from "./cache.js";
 import { AtlassianHttp, type HttpTimeouts } from "./http.js";
-import { matchesQuery, toTextResult } from "./tools/shared.js";
+import { toTextResult } from "./results.js";
+import { matchesQuery } from "./tools/shared.js";
 
 test("ReferenceCache shares one in-flight load between concurrent callers", async () => {
   const cache = new ReferenceCache(60_000);

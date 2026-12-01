@@ -17,9 +17,6 @@ import { registerJiraTools } from "./tools/jira.js";
 import type { JiraClientConfig } from "./types.js";
 
 export { parseCustomFields } from "./config.js";
-export { retryDelayMs } from "./http.js";
-export { jqlString } from "./query.js";
-export { sanitizeFileName } from "./tools/attachments.js";
 export type { JiraClientConfig } from "./types.js";
 
 export const projectRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
