@@ -1,6 +1,7 @@
 import type { ReferenceCache } from "./cache.js";
 import { MAX_LIST_PAGES, type AtlassianHttp } from "./http.js";
 import { Allowlist, projectOfIssue, scopeJql } from "./access.js";
+import { safePathId } from "./ids.js";
 import { jqlString } from "./query.js";
 import type {
   CustomFieldMapping,
@@ -56,7 +57,14 @@ const BASE_ISSUE_FIELDS = [
 
 const SEARCH_FIELDS = "summary,status,issuetype,priority,assignee,project,created,updated";
 
-const issuePath = (issueKey: string) => `/rest/api/3/issue/${encodeURIComponent(issueKey)}`;
+/**
+ * Builds the path of an issue. Every id that reaches a Jira path goes through safePathId, so `..` or a
+ * slash cannot turn into another endpoint.
+ *
+ * @param issueKey Issue key or numeric issue id.
+ * @returns Path of the issue resource.
+ */
+const issuePath = (issueKey: string) => `/rest/api/3/issue/${safePathId("issue key", issueKey)}`;
 
 /**
  * Narrows an unchecked response to a list; Jira occasionally answers with an object or nothing.
@@ -297,7 +305,7 @@ export class JiraClient {
   async getComment(issueKey: string, commentId: string): Promise<JiraComment> {
     this.guardIssue(issueKey);
     return this.cached(`comment:${issueKey}:${commentId}`, () =>
-      this.http.get<JiraComment>(`${issuePath(issueKey)}/comment/${encodeURIComponent(commentId)}`)
+      this.http.get<JiraComment>(`${issuePath(issueKey)}/comment/${safePathId("comment id", commentId)}`)
     );
   }
 
@@ -386,7 +394,7 @@ export class JiraClient {
    * @returns Attachment metadata.
    */
   async getAttachmentMeta(attachmentId: string): Promise<JiraAttachmentMeta> {
-    return this.http.get<JiraAttachmentMeta>(`/rest/api/3/attachment/${encodeURIComponent(attachmentId)}`);
+    return this.http.get<JiraAttachmentMeta>(`/rest/api/3/attachment/${safePathId("attachment id", attachmentId)}`);
   }
 
   /**
@@ -403,7 +411,7 @@ export class JiraClient {
     overwrite: boolean
   ): Promise<{ bytes: number; mimeType: string }> {
     return this.http.downloadToFile(
-      `/rest/api/3/attachment/content/${encodeURIComponent(attachmentId)}`,
+      `/rest/api/3/attachment/content/${safePathId("attachment id", attachmentId)}`,
       `Jira attachment ${attachmentId}`,
       target,
       overwrite
@@ -503,7 +511,7 @@ export class JiraClient {
    */
   async getProject(projectKey: string): Promise<JiraProjectDetail> {
     this.guardProject(projectKey);
-    return this.http.get<JiraProjectDetail>(`/rest/api/3/project/${encodeURIComponent(projectKey)}`);
+    return this.http.get<JiraProjectDetail>(`/rest/api/3/project/${safePathId("project key", projectKey)}`);
   }
 
   /**
@@ -529,7 +537,7 @@ export class JiraClient {
    * @returns The filter.
    */
   async getFilter(filterId: string): Promise<JiraFilter> {
-    return this.http.get<JiraFilter>(`/rest/api/3/filter/${encodeURIComponent(filterId)}`);
+    return this.http.get<JiraFilter>(`/rest/api/3/filter/${safePathId("filter id", filterId)}`);
   }
 
   /**
@@ -734,7 +742,7 @@ export class JiraClient {
       return;
     }
 
-    const board = await this.http.get<JiraBoard>(`/rest/agile/1.0/board/${encodeURIComponent(boardId)}`);
+    const board = await this.http.get<JiraBoard>(`/rest/agile/1.0/board/${safePathId("board id", boardId)}`);
     this.projectAllowlist.assert(board?.location?.projectKey);
   }
 
@@ -748,7 +756,7 @@ export class JiraClient {
   async getSprints(boardId: string, state?: string): Promise<JiraSprint[]> {
     await this.guardBoard(boardId);
     return this.listAll<JiraSprint>(
-      `/rest/agile/1.0/board/${encodeURIComponent(boardId)}/sprint`,
+      `/rest/agile/1.0/board/${safePathId("board id", boardId)}/sprint`,
       "values",
       state ? { state } : {}
     );
@@ -763,7 +771,7 @@ export class JiraClient {
    */
   async getSprintIssues(sprintId: string, params: { limit: number; startAt: number }): Promise<JiraSprintIssues> {
     const result = await this.http.get<JiraSprintIssues>(
-      `/rest/agile/1.0/sprint/${encodeURIComponent(sprintId)}/issue`,
+      `/rest/agile/1.0/sprint/${safePathId("sprint id", sprintId)}/issue`,
       {
         maxResults: String(params.limit),
         startAt: String(params.startAt),

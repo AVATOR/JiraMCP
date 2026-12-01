@@ -1,5 +1,6 @@
 import { Allowlist } from "./access.js";
 import type { ReferenceCache } from "./cache.js";
+import { safePathId } from "./ids.js";
 import { MAX_LIST_PAGES, type AtlassianHttp } from "./http.js";
 import { cqlSearchString, jqlString, nextCursor } from "./query.js";
 import type {
@@ -27,6 +28,15 @@ import type {
 function pageQuery(limit: number, cursor?: string): Record<string, string> {
   return cursor ? { limit: String(limit), cursor } : { limit: String(limit) };
 }
+
+/**
+ * Builds the path of a page. Ids that reach a Confluence path go through safePathId, so `..` or a slash
+ * cannot turn into another endpoint. Space keys are not ids and never come through here.
+ *
+ * @param pageId Page id.
+ * @returns Path of the v2 page resource.
+ */
+const pagePath = (pageId: string) => `/wiki/api/v2/pages/${safePathId("page id", pageId)}`;
 
 /**
  * Confluence REST client. Only issues GET requests, so it cannot modify anything.
@@ -84,9 +94,7 @@ export class ConfluenceClient {
       return;
     }
 
-    const page = await this.cache.get(`page-space:${pageId}`, () =>
-      this.http.get<ConfluencePage>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}`)
-    );
+    const page = await this.cache.get(`page-space:${pageId}`, () => this.http.get<ConfluencePage>(pagePath(pageId)));
     await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
   }
 
@@ -101,7 +109,7 @@ export class ConfluenceClient {
    * @returns Raw page with a storage-format body.
    */
   async getPage(pageId: string): Promise<ConfluencePage> {
-    const page = await this.http.get<ConfluencePage>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}`, {
+    const page = await this.http.get<ConfluencePage>(pagePath(pageId), {
       "body-format": "storage",
       "include-labels": "true"
     });
@@ -117,9 +125,7 @@ export class ConfluenceClient {
    */
   async getAncestors(pageId: string): Promise<ConfluenceAncestor[]> {
     await this.guardPage(pageId);
-    const result = await this.http.get<{ results?: ConfluenceAncestor[] }>(
-      `/wiki/api/v2/pages/${encodeURIComponent(pageId)}/ancestors`
-    );
+    const result = await this.http.get<{ results?: ConfluenceAncestor[] }>(`${pagePath(pageId)}/ancestors`);
     return result?.results ?? [];
   }
 
@@ -185,10 +191,7 @@ export class ConfluenceClient {
    */
   async getChildren(pageId: string, limit: number, cursor?: string): Promise<ConfluenceChildren> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceChildren>(
-      `/wiki/api/v2/pages/${encodeURIComponent(pageId)}/children`,
-      pageQuery(limit, cursor)
-    );
+    return this.http.get<ConfluenceChildren>(`${pagePath(pageId)}/children`, pageQuery(limit, cursor));
   }
 
   /**
@@ -207,7 +210,7 @@ export class ConfluenceClient {
     cursor?: string
   ): Promise<ConfluenceComments> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceComments>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}/${kind}-comments`, {
+    return this.http.get<ConfluenceComments>(`${pagePath(pageId)}/${kind}-comments`, {
       ...pageQuery(limit, cursor),
       "body-format": "storage"
     });
@@ -223,10 +226,7 @@ export class ConfluenceClient {
    */
   async getAttachments(pageId: string, limit: number, cursor?: string): Promise<ConfluenceAttachments> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceAttachments>(
-      `/wiki/api/v2/pages/${encodeURIComponent(pageId)}/attachments`,
-      pageQuery(limit, cursor)
-    );
+    return this.http.get<ConfluenceAttachments>(`${pagePath(pageId)}/attachments`, pageQuery(limit, cursor));
   }
 
   /**
@@ -237,7 +237,7 @@ export class ConfluenceClient {
    */
   async getAttachmentMeta(attachmentId: string): Promise<ConfluenceAttachment> {
     const meta = await this.http.get<ConfluenceAttachment>(
-      `/wiki/api/v2/attachments/${encodeURIComponent(attachmentId)}`
+      `/wiki/api/v2/attachments/${safePathId("attachment id", attachmentId)}`
     );
 
     if (this.spaceAllowlist) {
@@ -288,7 +288,7 @@ export class ConfluenceClient {
    */
   async getVersions(pageId: string, limit: number, cursor?: string): Promise<ConfluenceVersions> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceVersions>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}/versions`, {
+    return this.http.get<ConfluenceVersions>(`${pagePath(pageId)}/versions`, {
       ...pageQuery(limit, cursor),
       sort: "-modified-date"
     });
@@ -395,7 +395,7 @@ export class ConfluenceClient {
       query.cursor = cursor;
     }
 
-    return this.http.get<ConfluenceSpacePages>(`/wiki/api/v2/spaces/${encodeURIComponent(spaceId)}/pages`, query);
+    return this.http.get<ConfluenceSpacePages>(`/wiki/api/v2/spaces/${safePathId("space id", spaceId)}/pages`, query);
   }
 
   /**
@@ -437,7 +437,7 @@ export class ConfluenceClient {
    * @returns The page as it was in that version.
    */
   async getPageVersion(pageId: string, version: number): Promise<ConfluencePage> {
-    const page = await this.http.get<ConfluencePage>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}`, {
+    const page = await this.http.get<ConfluencePage>(pagePath(pageId), {
       "body-format": "storage",
       version: String(version)
     });
