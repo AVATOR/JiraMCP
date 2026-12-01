@@ -568,6 +568,49 @@ export class JiraClient {
   }
 
   /**
+   * Fetches only the newest changes of an issue. Jira lists the history oldest first, so the first
+   * page tells how many entries there are and the tail is read from where it starts: one or two
+   * requests instead of walking up to 20 pages of a long history.
+   *
+   * @param issueKey Issue key.
+   * @param count How many of the newest entries are wanted.
+   * @returns The newest `count` entries, oldest first, and the number of entries the issue has.
+   */
+  async getRecentChangelog(issueKey: string, count: number): Promise<{ entries: JiraChangelogEntry[]; total: number }> {
+    return this.guarded(issueKey, async (key) => {
+      const path = `${issuePath(key)}/changelog`;
+      const first = await this.http.get<JiraPage<JiraChangelogEntry>>(path, { startAt: "0", maxResults: "100" });
+      const head = asList<JiraChangelogEntry>(first.values);
+      const total = Math.max(first.total ?? head.length, head.length);
+
+      if (head.length >= total || !head.length) {
+        return { entries: head.slice(-count), total };
+      }
+
+      const start = Math.max(0, total - count);
+      const entries = start < head.length ? head.slice(start) : [];
+      let next = Math.max(start, head.length);
+
+      while (next < total && entries.length < count) {
+        const page = await this.http.get<JiraPage<JiraChangelogEntry>>(path, {
+          startAt: String(next),
+          maxResults: String(Math.min(100, total - next))
+        });
+        const batch = asList<JiraChangelogEntry>(page.values);
+
+        if (!batch.length) {
+          break;
+        }
+
+        entries.push(...batch);
+        next += batch.length;
+      }
+
+      return { entries: entries.slice(-count), total };
+    });
+  }
+
+  /**
    * Fetches the time logged on an issue.
    *
    * @param issueKey Issue key.

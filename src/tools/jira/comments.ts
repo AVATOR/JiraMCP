@@ -115,7 +115,11 @@ export function registerCommentTools(server: McpServer, client: JiraClient) {
     output: changelogOutput,
     run: async ({ issueKey, field, limit }) => {
       const needle = field?.trim().toLowerCase();
-      const matching = (await client.getChangelog(issueKey))
+      // Without a field filter only the newest entries are needed, so the tail is read directly;
+      // a filter has to look through the whole history.
+      const recent = needle ? undefined : await client.getRecentChangelog(issueKey, limit ?? 20);
+      const entries = recent?.entries ?? (await client.getChangelog(issueKey));
+      const matching = entries
         .map((entry) => ({
           ...entry,
           items: (entry.items ?? []).filter((item) => !needle || item.field?.toLowerCase() === needle)
@@ -123,10 +127,11 @@ export function registerCommentTools(server: McpServer, client: JiraClient) {
         .filter((entry) => entry.items.length)
         .reverse();
       const shown = matching.slice(0, limit ?? 20);
+      const total = recent ? Math.max(recent.total, matching.length) : matching.length;
       return {
         data: shown,
-        render: () => formatChangelog(shown, { issueKey, total: matching.length, field }),
-        structured: changelogData(shown, issueKey, matching.length)
+        render: () => formatChangelog(shown, { issueKey, total, field }),
+        structured: changelogData(shown, issueKey, total)
       };
     }
   });

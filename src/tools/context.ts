@@ -127,7 +127,7 @@ export async function gatherIssueContext(
     wanted.has("comments")
       ? settle("Comments", () => jira.findComments(issueKey, { limit: commentLimit ?? 5, order: "desc" }))
       : undefined,
-    wanted.has("history") ? settle("History", () => jira.getChangelog(issueKey)) : undefined,
+    wanted.has("history") ? settle("History", () => jira.getRecentChangelog(issueKey, historyLimit ?? 10)) : undefined,
     wanted.has("links") || wanted.has("pages") ? settle("Remote links", () => jira.getRemoteLinks(issueKey)) : undefined
   ]);
 
@@ -154,10 +154,11 @@ export async function gatherIssueContext(
   }
 
   if (history?.value) {
-    const matching = history.value.filter((entry) => entry.items?.length).reverse();
+    const matching = history.value.entries.filter((entry) => entry.items?.length).reverse();
     const shown = matching.slice(0, historyLimit ?? 10);
-    parts.push("## History", formatChangelog(shown, { issueKey, total: matching.length }));
-    structured.history = changelogData(shown, issueKey, matching.length);
+    const total = Math.max(history.value.total, matching.length);
+    parts.push("## History", formatChangelog(shown, { issueKey, total }));
+    structured.history = changelogData(shown, issueKey, total);
   }
 
   if (links?.note) {

@@ -631,6 +631,40 @@ test("jira_get_changelog lists changes newest first and filters by field", async
   assert.equal(calls[0].url.searchParams.get("startAt"), "0");
 });
 
+test("jira_get_changelog reads only the tail of a long history, newest first", async () => {
+  const total = 250;
+  const entry = (index: number) => ({
+    id: String(index),
+    created: "2026-09-01T10:00:00.000+0000",
+    items: [{ field: "status", fromString: `s${index}`, toString: `s${index + 1}` }]
+  });
+  const { client, calls } = await connect({
+    "/rest/api/3/issue/ABC-1/changelog": (url) => {
+      const start = Number(url.searchParams.get("startAt"));
+      const size = Math.min(Number(url.searchParams.get("maxResults")), total - start);
+      return json({ total, values: Array.from({ length: size }, (_, i) => entry(start + i)) });
+    }
+  });
+
+  const { text } = await call(client, "jira_get_changelog", { issueKey: "ABC-1", limit: 3 });
+
+  assert.match(text, /showing 3 of 250 changes \(newest first\)/);
+  assert.ok(text.indexOf("s249 → s250") < text.indexOf("s247 → s248"), "newest change comes first");
+  assert.doesNotMatch(text, /s246 → s247/);
+  assert.deepEqual(
+    calls.map((request) => [request.url.searchParams.get("startAt"), request.url.searchParams.get("maxResults")]),
+    [
+      ["0", "100"],
+      ["247", "3"]
+    ]
+  );
+
+  // A field filter has to see the whole history.
+  calls.length = 0;
+  await call(client, "jira_get_changelog", { issueKey: "ABC-1", field: "status", limit: 3 });
+  assert.equal(calls.length, 3);
+});
+
 test("jira_get_worklogs sums the logged time", async () => {
   const { client } = await connect({
     "/rest/api/3/issue/ABC-1/worklog": () =>
