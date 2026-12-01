@@ -355,11 +355,12 @@ export class JiraClient {
     }
 
     // Walk newest-first until comments get older than `since`; Jira has no server-side date filter here.
+    // The walk stops after MAX_LIST_PAGES pages, so an issue with thousands of comments cannot keep it busy.
     const since = params.since;
     const matched: JiraComment[] = [];
     let startAt = 0;
 
-    while (true) {
+    for (let pageNumber = 0; pageNumber < MAX_LIST_PAGES; pageNumber++) {
       const page = await this.http.get<JiraCommentPage>(path, {
         orderBy: "-created",
         maxResults: String(COMMENT_PAGE_SIZE),

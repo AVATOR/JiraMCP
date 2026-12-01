@@ -2,6 +2,7 @@ import { Allowlist } from "./access.js";
 import type { ReferenceCache } from "./cache.js";
 import { safePathId } from "./ids.js";
 import { MAX_LIST_PAGES, type AtlassianHttp } from "./http.js";
+import { asList } from "./lists.js";
 import { cqlSearchString, jqlString, nextCursor } from "./query.js";
 import type {
   ConfluenceAncestor,
@@ -157,14 +158,7 @@ export class ConfluenceClient {
 
     const query: Record<string, string> = { title: value, limit: "2" };
     if (spaceKey) {
-      const spaces = await this.http.get<ConfluenceSpaceList>("/wiki/api/v2/spaces", { keys: spaceKey });
-      const spaceId = spaces?.results?.[0]?.id;
-
-      if (!spaceId) {
-        throw new Error(`Confluence space not found: ${spaceKey}`);
-      }
-
-      query["space-id"] = spaceId;
+      query["space-id"] = await this.resolveSpaceId(spaceKey);
     }
 
     const pages = await this.http.get<ConfluenceSpacePages>("/wiki/api/v2/pages", query);
@@ -374,22 +368,35 @@ export class ConfluenceClient {
   }
 
   /**
-   * v2 lists pages by numeric space id, not by key, so the key is resolved first.
+   * v2 addresses spaces by numeric id, not by key, so the key is looked up; the id of a space does not
+   * change, so it is cached (`space-id:{key}`).
    *
    * @param spaceKey Space key.
+   * @returns The space id.
+   * @throws Error when no space has that key.
+   */
+  private resolveSpaceId(spaceKey: string): Promise<string> {
+    return this.cache.get(`space-id:${spaceKey.toLowerCase()}`, async () => {
+      const spaces = await this.http.get<ConfluenceSpaceList>("/wiki/api/v2/spaces", { keys: spaceKey });
+      const spaceId = spaces?.results?.[0]?.id;
+
+      if (!spaceId) {
+        throw new Error(`Confluence space not found: ${spaceKey}`);
+      }
+
+      return spaceId;
+    });
+  }
+
+  /**
+   * Lists one page of a space's pages, newest first.
+   *
+   * @param spaceId Space id.
    * @param limit Page size.
    * @param cursor Cursor from the previous page.
    * @returns Raw v2 pages response.
    */
-  async getSpacePages(spaceKey: string, limit: number, cursor?: string): Promise<ConfluenceSpacePages> {
-    this.guardSpace(spaceKey);
-    const spaces = await this.http.get<ConfluenceSpaceList>("/wiki/api/v2/spaces", { keys: spaceKey });
-    const spaceId = spaces?.results?.[0]?.id;
-
-    if (!spaceId) {
-      throw new Error(`Confluence space not found: ${spaceKey}`);
-    }
-
+  private listSpacePages(spaceId: string, limit: number, cursor?: string): Promise<ConfluenceSpacePages> {
     const query: Record<string, string> = { limit: String(limit), sort: "-modified-date" };
     if (cursor) {
       query.cursor = cursor;
@@ -399,7 +406,22 @@ export class ConfluenceClient {
   }
 
   /**
+   * v2 lists pages by numeric space id, not by key, so the key is resolved first.
+   *
+   * @param spaceKey Space key.
+   * @param limit Page size.
+   * @param cursor Cursor from the previous page.
+   * @returns Raw v2 pages response.
+   */
+  async getSpacePages(spaceKey: string, limit: number, cursor?: string): Promise<ConfluenceSpacePages> {
+    this.guardSpace(spaceKey);
+    return this.listSpacePages(await this.resolveSpaceId(spaceKey), limit, cursor);
+  }
+
+  /**
    * Reads the pages of a space page by page until `maxPages` are collected, for building a page tree.
+   * The space key is resolved once, and the walk ends at an empty page or a repeated cursor even when
+   * the API still announces a next page.
    *
    * @param spaceKey Space key.
    * @param maxPages Stop after this many pages.
@@ -409,15 +431,18 @@ export class ConfluenceClient {
     spaceKey: string,
     maxPages: number
   ): Promise<{ pages: ConfluencePageSummary[]; truncated: boolean }> {
+    this.guardSpace(spaceKey);
+    const spaceId = await this.resolveSpaceId(spaceKey);
     const pages: ConfluencePageSummary[] = [];
     let cursor: string | undefined;
 
     for (;;) {
-      const result = await this.getSpacePages(spaceKey, Math.min(250, maxPages - pages.length), cursor);
-      pages.push(...(result?.results ?? []));
+      const result = await this.listSpacePages(spaceId, Math.min(250, maxPages - pages.length), cursor);
+      const batch = asList<ConfluencePageSummary>(result?.results);
+      pages.push(...batch);
       const next = nextCursor(result?._links) ?? undefined;
 
-      if (!next) {
+      if (!next || !batch.length || next === cursor) {
         return { pages, truncated: false };
       }
 
