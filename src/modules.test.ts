@@ -329,3 +329,72 @@ test("a retried response has its body cancelled before the wait", async () => {
   assert.deepEqual(await http.get("/retry"), {});
   assert.equal(state.cancelled, true);
 });
+
+test("ReferenceCache purges expired entries on every write, not only when full", async (t) => {
+  const now = t.mock.method(Date, "now", () => 1_000);
+  const cache = new ReferenceCache(500);
+
+  await cache.get("a", () => Promise.resolve(1));
+  await cache.get("b", () => Promise.resolve(2));
+  assert.equal(cache.size, 2);
+
+  now.mock.mockImplementation(() => 1_600);
+  await cache.get("c", () => Promise.resolve(3));
+
+  assert.equal(cache.size, 1, "a and b expired and were dropped by the write of c");
+});
+
+test("ReferenceCache evicts the least recently used entry, and a read counts as use", async () => {
+  const cache = new ReferenceCache(60_000);
+  let loads = 0;
+  const load = () => Promise.resolve(++loads);
+
+  for (let i = 0; i < 500; i++) {
+    await cache.get(`key-${i}`, load);
+  }
+  assert.equal(cache.size, 500);
+
+  // key-0 is the oldest, but reading it makes key-1 the least recently used.
+  await cache.get("key-0", load);
+  await cache.get("new", load);
+
+  assert.equal(cache.size, 500);
+  assert.equal(loads, 501);
+  await cache.get("key-0", load);
+  assert.equal(loads, 501, "key-0 survived because it was read");
+  await cache.get("key-1", load);
+  assert.equal(loads, 502, "key-1 was the one dropped");
+});
+
+test("ReferenceCache re-setting an expired key refreshes its position", async (t) => {
+  const now = t.mock.method(Date, "now", () => 1_000);
+  const cache = new ReferenceCache(500);
+  let loads = 0;
+  const load = () => Promise.resolve(++loads);
+
+  await cache.get("old", load);
+  now.mock.mockImplementation(() => 1_400);
+  await cache.get("other", load);
+  now.mock.mockImplementation(() => 1_600);
+  await cache.get("old", load);
+
+  assert.equal(loads, 3);
+  assert.equal(cache.size, 2, "other is still fresh and old was reloaded once, not duplicated");
+});
+
+test("ReferenceCache keeps sharing in-flight loads and drops failures", async () => {
+  const cache = new ReferenceCache(60_000);
+  let loads = 0;
+
+  await assert.rejects(cache.get("bad", () => Promise.reject(new Error("boom"))));
+  assert.equal(cache.size, 0);
+  assert.equal(await cache.get("bad", () => Promise.resolve(++loads)), 1);
+
+  let release!: (value: number) => void;
+  const slow = () => new Promise<number>((resolve) => (release = resolve));
+  const first = cache.get("slow", slow);
+  const second = cache.get("slow", () => Promise.resolve(-1));
+  release(7);
+
+  assert.deepEqual(await Promise.all([first, second]), [7, 7]);
+});
