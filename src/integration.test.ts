@@ -12,7 +12,8 @@ import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { createServer, projectRoot } from "./server.js";
+import { fileURLToPath } from "node:url";
+import { createServer } from "./server.js";
 
 type Handler = (request: IncomingMessage, response: ServerResponse) => void;
 
@@ -183,7 +184,8 @@ test("attachment download follows the redirect and does not leak credentials to 
 
 // --- The built server as a child process, over stdio ---------------------------------------
 
-const entryPoint = path.join(projectRoot, "dist", "index.js");
+// The compiled sibling of the server: tests run from dist-test/, so this is not the published dist/.
+const entryPoint = fileURLToPath(new URL("./index.js", import.meta.url));
 
 // A cwd with an empty .env keeps the developer's real .env out of these runs.
 async function emptyEnvDir() {

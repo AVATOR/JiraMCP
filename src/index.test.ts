@@ -5,10 +5,11 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { projectRoot } from "./server.js";
+import { fileURLToPath } from "node:url";
 import { installFakeSecurity } from "./test-support.js";
 
-const entryPoint = path.join(projectRoot, "dist", "index.js");
+// The compiled sibling of the server: tests run from dist-test/, so this is not the published dist/.
+const entryPoint = fileURLToPath(new URL("./index.js", import.meta.url));
 
 type Run = { code: number | null; stderr: string };
 

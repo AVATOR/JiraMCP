@@ -8,7 +8,10 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
-    "outDir": "dist",
+    "sourceMap": true,
+    "incremental": true,
+    "tsBuildInfoFile": "dist-test/tsconfig.tsbuildinfo",
+    "outDir": "dist-test",
     "rootDir": "src",
     "types": ["node"]
   },
