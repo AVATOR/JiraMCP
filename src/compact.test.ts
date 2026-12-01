@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   formatAttachments,
   formatComments,
+  formatConfluencePage,
   formatConfluenceSearch,
   formatConfluenceSpacePages,
   formatIssue,
@@ -106,4 +107,59 @@ test("Confluence search and space listings", () => {
   );
   assert.match(space, /^MS — 1 pages/);
   assert.match(space, /cursor: abc$/);
+});
+
+test("a page body is converted to Markdown once for the Markdown and the structured form", async () => {
+  const { pageData } = await import("./structured.js");
+  let reads = 0;
+  const storage = {
+    get value() {
+      reads += 1;
+      return "<p>Hello</p>";
+    }
+  };
+  const page = { id: "1", title: "T", body: { storage } };
+
+  const markdown = formatConfluencePage(page, "https://x/wiki");
+  const structured = pageData(page, "https://x/wiki");
+
+  assert.match(markdown, /Hello/);
+  assert.equal(structured.body, "Hello");
+  assert.equal(reads, 1);
+});
+
+test("comparePageVersions diffs the Markdown of two versions and describes the change", async () => {
+  const { comparePageVersions } = await import("./compact/index.js");
+  const version = (number: number, html: string, message?: string) => ({
+    id: "9",
+    title: "Runbook",
+    version: { number, createdAt: `2026-01-0${number}T10:00:00`, authorId: "u1", message },
+    body: { storage: { value: html } }
+  });
+
+  const { data, text } = comparePageVersions(
+    version(1, "<p>Keep</p><p>Old step</p>"),
+    version(2, "<p>Keep</p><p>New step</p><p>Extra</p>", "Reworded"),
+    { pageId: "9", fromVersion: 1, toVersion: 2, context: 1 }
+  );
+
+  assert.equal(data.added, 3);
+  assert.equal(data.removed, 1);
+  assert.equal(data.title, "Runbook");
+  assert.match(data.diff, /^-Old step$/m);
+  assert.match(data.diff, /^\+New step$/m);
+  assert.match(
+    text,
+    /^Runbook \(9\): v1 \(2026-01-01, u1\) → v2 \(2026-01-02, u1\) — \+3 −1 lines\nChange message: Reworded/
+  );
+  assert.match(text, /````diff\n[\s\S]*````$/);
+
+  const same = comparePageVersions(version(1, "<p>Same</p>"), version(2, "<p>Same</p>"), {
+    pageId: "9",
+    fromVersion: 1,
+    toVersion: 2,
+    context: 2
+  });
+  assert.equal(same.data.diff, "");
+  assert.match(same.text, /_No textual changes\._$/);
 });

@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createServer, type JiraClientConfig, type ServerDeps } from "./server.js";
+import { createServer, type ServerDeps } from "./server.js";
+import type { JiraClientConfig } from "./types.js";
 
 export const BASE_URL = "https://example.atlassian.net";
 

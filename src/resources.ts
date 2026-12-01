@@ -3,7 +3,8 @@ import { z } from "zod";
 import { formatConfluencePage, formatIssue } from "./compact/index.js";
 import type { ConfluenceClient } from "./confluence-client.js";
 import type { JiraClient } from "./jira-client.js";
-import { toMarkdownResult } from "./tools/shared.js";
+import { DEFAULT_MAX_RESPONSE_CHARS, limitsOf } from "./limits.js";
+import { toMarkdownResult } from "./results.js";
 
 // A resource is read whole into the client's context, so a body is served in parts of at most this size;
 // each part names the URI of the next one (?offset=).
@@ -15,9 +16,15 @@ export const MAX_RESOURCE_CHARS = 40_000;
  * @param text Whole Markdown body.
  * @param uri Resource URI without a query, used to point at the next part.
  * @param offset Character offset of the part to serve.
+ * @param maxChars Size cap of Markdown results (JIRA_MAX_RESPONSE_CHARS), applied to the part.
  * @returns Text for a resource's contents entry.
  */
-export function resourcePart(text: string, uri: string, offset: number): string {
+export function resourcePart(
+  text: string,
+  uri: string,
+  offset: number,
+  maxChars: number = DEFAULT_MAX_RESPONSE_CHARS
+): string {
   const start = Math.min(offset, text.length);
   let end = Math.min(start + MAX_RESOURCE_CHARS, text.length);
 
@@ -41,7 +48,7 @@ export function resourcePart(text: string, uri: string, offset: number): string 
       "]";
   }
 
-  return toMarkdownResult(body).content[0].text;
+  return toMarkdownResult(body, { maxChars }).content[0].text;
 }
 
 /**
@@ -96,7 +103,12 @@ export function registerResources(server: McpServer, jira: JiraClient, confluenc
         {
           uri: uri.href,
           mimeType: "text/markdown",
-          text: resourcePart(formatIssue(issue, jira.customFields), `jira://issue/${issueKey}`, offsetOf(offset))
+          text: resourcePart(
+            formatIssue(issue, jira.customFields),
+            `jira://issue/${issueKey}`,
+            offsetOf(offset),
+            limitsOf(server).maxResponseChars
+          )
         }
       ]
     };
@@ -114,7 +126,8 @@ export function registerResources(server: McpServer, jira: JiraClient, confluenc
           text: resourcePart(
             formatConfluencePage(page, confluence.baseUrl, ancestors),
             `confluence://page/${pageId}`,
-            offsetOf(offset)
+            offsetOf(offset),
+            limitsOf(server).maxResponseChars
           )
         }
       ]

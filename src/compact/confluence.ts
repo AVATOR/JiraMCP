@@ -1,6 +1,5 @@
 // Renders Confluence REST payloads as compact Markdown.
 
-import { storageToMarkdown } from "../storage.js";
 import type {
   ConfluenceAttachment,
   ConfluenceChildren,
@@ -11,8 +10,10 @@ import type {
   ConfluenceSpacePages,
   ConfluenceVersion
 } from "../types.js";
+import { diffLines, formatDiff } from "../diff.js";
 import { nextCursor } from "../query.js";
 import { countLine, fileSize, shortDate, table } from "./common.js";
+import { storageText } from "./content.js";
 
 /**
  * v2 spaces: [{ id, key, name, type, status }].
@@ -136,7 +137,7 @@ export function formatConfluencePage(
     }
   }
 
-  lines.push("", storageToMarkdown(page?.body?.storage?.value ?? "") || "_(empty)_");
+  lines.push("", storageText(page?.body?.storage) || "_(empty)_");
   return lines.join("\n");
 }
 
@@ -185,7 +186,7 @@ export function formatConfluenceComments(
     const status =
       comment.resolutionStatus && comment.resolutionStatus !== "open" ? ` · ${comment.resolutionStatus}` : "";
     const title = `### ${shortDate(comment.version?.createdAt)} — author ${comment.version?.authorId ?? "?"} · id ${comment.id}${status}`;
-    return `${title}\n${storageToMarkdown(comment.body?.storage?.value ?? "") || "_(empty)_"}`;
+    return `${title}\n${storageText(comment.body?.storage) || "_(empty)_"}`;
   });
   const lines = [header, ...blocks];
 
@@ -355,4 +356,47 @@ export function formatConfluenceTree(
 
   lines.push("", ...tree.nodes.map((node) => `${"  ".repeat(node.depth - 1)}- ${node.title ?? ""} (${node.id})`));
   return lines.join("\n");
+}
+
+export type PageDiff = {
+  pageId: string;
+  title?: string;
+  fromVersion: number;
+  toVersion: number;
+  added: number;
+  removed: number;
+  diff: string;
+};
+
+/**
+ * Compares two versions of a page as a line diff of their Markdown text.
+ *
+ * @param older The earlier version, with its storage-format body.
+ * @param newer The later version, with its storage-format body.
+ * @param view Page id, the two version numbers and the unchanged lines to keep around changes.
+ * @returns The structured diff and its Markdown rendering.
+ */
+export function comparePageVersions(
+  older: ConfluencePage,
+  newer: ConfluencePage,
+  view: { pageId: string; fromVersion: number; toVersion: number; context: number }
+): { data: PageDiff; text: string } {
+  const { pageId, fromVersion, toVersion } = view;
+  const lines = (page: ConfluencePage) => storageText(page.body?.storage).split("\n");
+  const changes = diffLines(lines(older), lines(newer));
+  const added = changes.filter((line) => line.op === "+").length;
+  const removed = changes.filter((line) => line.op === "-").length;
+  const body = formatDiff(changes, view.context);
+  const data = { pageId, title: newer.title, fromVersion, toVersion, added, removed, diff: body };
+
+  const meta = (page: ConfluencePage, number: number) =>
+    `v${number}${page.version?.createdAt ? ` (${page.version.createdAt.slice(0, 10)}${page.version.authorId ? `, ${page.version.authorId}` : ""})` : ""}`;
+  const text = [
+    `${newer.title ?? pageId} (${pageId}): ${meta(older, fromVersion)} → ${meta(newer, toVersion)} — +${added} −${removed} lines`,
+    ...(newer.version?.message ? [`Change message: ${newer.version.message}`] : []),
+    "",
+    body ? `\`\`\`\`diff\n${body}\n\`\`\`\`` : "_No textual changes._"
+  ].join("\n");
+
+  return { data, text };
 }

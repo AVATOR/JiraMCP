@@ -1,6 +1,8 @@
 import { Allowlist } from "./access.js";
-import type { ReferenceCache } from "./cache.js";
+import { ReferenceCache } from "./cache.js";
+import { safePathId } from "./ids.js";
 import { MAX_LIST_PAGES, type AtlassianHttp } from "./http.js";
+import { asList } from "./lists.js";
 import { cqlSearchString, jqlString, nextCursor } from "./query.js";
 import type {
   ConfluenceAncestor,
@@ -29,17 +31,36 @@ function pageQuery(limit: number, cursor?: string): Record<string, string> {
 }
 
 /**
+ * How long the space of a page is remembered for the allowlist check. Short on purpose: a page that was
+ * moved into a space the server must not read has to stop being readable quickly.
+ */
+export const PAGE_SPACE_CACHE_TTL_MS = 60_000;
+
+/**
+ * Builds the path of a page. Ids that reach a Confluence path go through safePathId, so `..` or a slash
+ * cannot turn into another endpoint. Space keys are not ids and never come through here.
+ *
+ * @param pageId Page id.
+ * @returns Path of the v2 page resource.
+ */
+const pagePath = (pageId: string) => `/wiki/api/v2/pages/${safePathId("page id", pageId)}`;
+
+/**
  * Confluence REST client. Only issues GET requests, so it cannot modify anything.
  */
 export class ConfluenceClient {
   // Space keys the server may read; undefined means no limit.
   readonly allowedSpaces?: string[];
   private readonly spaceAllowlist?: Allowlist;
+  // Space of each page that was checked against the allowlist.
+  private readonly pageSpaces = new ReferenceCache(PAGE_SPACE_CACHE_TTL_MS);
 
   constructor(
     private readonly http: AtlassianHttp,
     private readonly cache: ReferenceCache,
-    allowedSpaces?: string[]
+    allowedSpaces?: string[],
+    // Short-lived cache for page reads; without it every read goes to Confluence.
+    private readonly issueCache?: ReferenceCache
   ) {
     this.allowedSpaces = allowedSpaces?.length ? allowedSpaces : undefined;
     this.spaceAllowlist = this.allowedSpaces
@@ -75,7 +96,7 @@ export class ConfluenceClient {
   }
 
   /**
-   * Refuses a page outside the allowed spaces, looking its space up first (cached).
+   * Refuses a page outside the allowed spaces, looking its space up first (cached for PAGE_SPACE_CACHE_TTL_MS).
    *
    * @param pageId Page id.
    */
@@ -84,10 +105,35 @@ export class ConfluenceClient {
       return;
     }
 
-    const page = await this.cache.get(`page-space:${pageId}`, () =>
-      this.http.get<ConfluencePage>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}`)
-    );
-    await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
+    const id = safePathId("page id", pageId);
+    const page = await this.pageSpaces.get(`page-space:${id}`, () => this.http.get<ConfluencePage>(pagePath(id)));
+    await this.guardSpaceId(page?.spaceId, `Page ${id}`);
+  }
+
+  /**
+   * Remembers the space of a page that was just loaded and passed the allowlist, so the guard of the next
+   * call for the same page needs no request of its own.
+   *
+   * @param pageId Id of the page.
+   * @param page The loaded page, which is in an allowed space.
+   */
+  private rememberPageSpace(pageId: string, page: ConfluencePage): void {
+    if (this.spaceAllowlist) {
+      void this.pageSpaces.get(`page-space:${safePathId("page id", pageId)}`, () =>
+        Promise.resolve({ spaceId: page.spaceId })
+      );
+    }
+  }
+
+  /**
+   * Reads through the short-lived page cache when there is one.
+   *
+   * @param key Cache key.
+   * @param load Loader called on a miss.
+   * @returns The cached or freshly loaded value.
+   */
+  private cached<T>(key: string, load: () => Promise<T>): Promise<T> {
+    return this.issueCache ? this.issueCache.get(key, load) : load();
   }
 
   get baseUrl(): string {
@@ -95,17 +141,20 @@ export class ConfluenceClient {
   }
 
   /**
-   * Fetches a Confluence page with its body in storage format.
+   * Fetches a Confluence page with its body in storage format; repeated reads within the issue cache TTL
+   * are served from memory.
    *
    * @param pageId Page id.
    * @returns Raw page with a storage-format body.
    */
   async getPage(pageId: string): Promise<ConfluencePage> {
-    const page = await this.http.get<ConfluencePage>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}`, {
-      "body-format": "storage",
-      "include-labels": "true"
-    });
-    await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
+    const id = safePathId("page id", pageId);
+    // The space check below runs on every call, so a cached page is never served past the allowlist.
+    const page = await this.cached(`confluence-page:${id}`, () =>
+      this.http.get<ConfluencePage>(pagePath(id), { "body-format": "storage", "include-labels": "true" })
+    );
+    await this.guardSpaceId(page?.spaceId, `Page ${id}`);
+    this.rememberPageSpace(id, page);
     return page;
   }
 
@@ -117,9 +166,7 @@ export class ConfluenceClient {
    */
   async getAncestors(pageId: string): Promise<ConfluenceAncestor[]> {
     await this.guardPage(pageId);
-    const result = await this.http.get<{ results?: ConfluenceAncestor[] }>(
-      `/wiki/api/v2/pages/${encodeURIComponent(pageId)}/ancestors`
-    );
+    const result = await this.http.get<{ results?: ConfluenceAncestor[] }>(`${pagePath(pageId)}/ancestors`);
     return result?.results ?? [];
   }
 
@@ -151,14 +198,7 @@ export class ConfluenceClient {
 
     const query: Record<string, string> = { title: value, limit: "2" };
     if (spaceKey) {
-      const spaces = await this.http.get<ConfluenceSpaceList>("/wiki/api/v2/spaces", { keys: spaceKey });
-      const spaceId = spaces?.results?.[0]?.id;
-
-      if (!spaceId) {
-        throw new Error(`Confluence space not found: ${spaceKey}`);
-      }
-
-      query["space-id"] = spaceId;
+      query["space-id"] = await this.resolveSpaceId(spaceKey);
     }
 
     const pages = await this.http.get<ConfluenceSpacePages>("/wiki/api/v2/pages", query);
@@ -185,10 +225,7 @@ export class ConfluenceClient {
    */
   async getChildren(pageId: string, limit: number, cursor?: string): Promise<ConfluenceChildren> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceChildren>(
-      `/wiki/api/v2/pages/${encodeURIComponent(pageId)}/children`,
-      pageQuery(limit, cursor)
-    );
+    return this.http.get<ConfluenceChildren>(`${pagePath(pageId)}/children`, pageQuery(limit, cursor));
   }
 
   /**
@@ -207,7 +244,7 @@ export class ConfluenceClient {
     cursor?: string
   ): Promise<ConfluenceComments> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceComments>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}/${kind}-comments`, {
+    return this.http.get<ConfluenceComments>(`${pagePath(pageId)}/${kind}-comments`, {
       ...pageQuery(limit, cursor),
       "body-format": "storage"
     });
@@ -223,10 +260,7 @@ export class ConfluenceClient {
    */
   async getAttachments(pageId: string, limit: number, cursor?: string): Promise<ConfluenceAttachments> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceAttachments>(
-      `/wiki/api/v2/pages/${encodeURIComponent(pageId)}/attachments`,
-      pageQuery(limit, cursor)
-    );
+    return this.http.get<ConfluenceAttachments>(`${pagePath(pageId)}/attachments`, pageQuery(limit, cursor));
   }
 
   /**
@@ -237,7 +271,7 @@ export class ConfluenceClient {
    */
   async getAttachmentMeta(attachmentId: string): Promise<ConfluenceAttachment> {
     const meta = await this.http.get<ConfluenceAttachment>(
-      `/wiki/api/v2/attachments/${encodeURIComponent(attachmentId)}`
+      `/wiki/api/v2/attachments/${safePathId("attachment id", attachmentId)}`
     );
 
     if (this.spaceAllowlist) {
@@ -288,7 +322,7 @@ export class ConfluenceClient {
    */
   async getVersions(pageId: string, limit: number, cursor?: string): Promise<ConfluenceVersions> {
     await this.guardPage(pageId);
-    return this.http.get<ConfluenceVersions>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}/versions`, {
+    return this.http.get<ConfluenceVersions>(`${pagePath(pageId)}/versions`, {
       ...pageQuery(limit, cursor),
       sort: "-modified-date"
     });
@@ -374,6 +408,44 @@ export class ConfluenceClient {
   }
 
   /**
+   * v2 addresses spaces by numeric id, not by key, so the key is looked up; the id of a space does not
+   * change, so it is cached (`space-id:{key}`).
+   *
+   * @param spaceKey Space key.
+   * @returns The space id.
+   * @throws Error when no space has that key.
+   */
+  private resolveSpaceId(spaceKey: string): Promise<string> {
+    return this.cache.get(`space-id:${spaceKey.toLowerCase()}`, async () => {
+      const spaces = await this.http.get<ConfluenceSpaceList>("/wiki/api/v2/spaces", { keys: spaceKey });
+      const spaceId = spaces?.results?.[0]?.id;
+
+      if (!spaceId) {
+        throw new Error(`Confluence space not found: ${spaceKey}`);
+      }
+
+      return spaceId;
+    });
+  }
+
+  /**
+   * Lists one page of a space's pages, newest first.
+   *
+   * @param spaceId Space id.
+   * @param limit Page size.
+   * @param cursor Cursor from the previous page.
+   * @returns Raw v2 pages response.
+   */
+  private listSpacePages(spaceId: string, limit: number, cursor?: string): Promise<ConfluenceSpacePages> {
+    const query: Record<string, string> = { limit: String(limit), sort: "-modified-date" };
+    if (cursor) {
+      query.cursor = cursor;
+    }
+
+    return this.http.get<ConfluenceSpacePages>(`/wiki/api/v2/spaces/${safePathId("space id", spaceId)}/pages`, query);
+  }
+
+  /**
    * v2 lists pages by numeric space id, not by key, so the key is resolved first.
    *
    * @param spaceKey Space key.
@@ -383,23 +455,13 @@ export class ConfluenceClient {
    */
   async getSpacePages(spaceKey: string, limit: number, cursor?: string): Promise<ConfluenceSpacePages> {
     this.guardSpace(spaceKey);
-    const spaces = await this.http.get<ConfluenceSpaceList>("/wiki/api/v2/spaces", { keys: spaceKey });
-    const spaceId = spaces?.results?.[0]?.id;
-
-    if (!spaceId) {
-      throw new Error(`Confluence space not found: ${spaceKey}`);
-    }
-
-    const query: Record<string, string> = { limit: String(limit), sort: "-modified-date" };
-    if (cursor) {
-      query.cursor = cursor;
-    }
-
-    return this.http.get<ConfluenceSpacePages>(`/wiki/api/v2/spaces/${encodeURIComponent(spaceId)}/pages`, query);
+    return this.listSpacePages(await this.resolveSpaceId(spaceKey), limit, cursor);
   }
 
   /**
    * Reads the pages of a space page by page until `maxPages` are collected, for building a page tree.
+   * The space key is resolved once, and the walk ends at an empty page or a repeated cursor even when
+   * the API still announces a next page.
    *
    * @param spaceKey Space key.
    * @param maxPages Stop after this many pages.
@@ -409,15 +471,18 @@ export class ConfluenceClient {
     spaceKey: string,
     maxPages: number
   ): Promise<{ pages: ConfluencePageSummary[]; truncated: boolean }> {
+    this.guardSpace(spaceKey);
+    const spaceId = await this.resolveSpaceId(spaceKey);
     const pages: ConfluencePageSummary[] = [];
     let cursor: string | undefined;
 
     for (;;) {
-      const result = await this.getSpacePages(spaceKey, Math.min(250, maxPages - pages.length), cursor);
-      pages.push(...(result?.results ?? []));
+      const result = await this.listSpacePages(spaceId, Math.min(250, maxPages - pages.length), cursor);
+      const batch = asList<ConfluencePageSummary>(result?.results);
+      pages.push(...batch);
       const next = nextCursor(result?._links) ?? undefined;
 
-      if (!next) {
+      if (!next || !batch.length || next === cursor) {
         return { pages, truncated: false };
       }
 
@@ -437,11 +502,11 @@ export class ConfluenceClient {
    * @returns The page as it was in that version.
    */
   async getPageVersion(pageId: string, version: number): Promise<ConfluencePage> {
-    const page = await this.http.get<ConfluencePage>(`/wiki/api/v2/pages/${encodeURIComponent(pageId)}`, {
-      "body-format": "storage",
-      version: String(version)
-    });
-    await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
+    const id = safePathId("page id", pageId);
+    const page = await this.cached(`confluence-page:${id}:v${version}`, () =>
+      this.http.get<ConfluencePage>(pagePath(id), { "body-format": "storage", version: String(version) })
+    );
+    await this.guardSpaceId(page?.spaceId, `Page ${id}`);
     return page;
   }
 }

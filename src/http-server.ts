@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Metrics } from "./metrics.js";
+import { errorMessage } from "./errors.js";
 
 const MCP_PATH = "/mcp";
 const HEALTH_PATH = "/healthz";
@@ -174,6 +175,152 @@ async function handleMcp(req: IncomingMessage, res: ServerResponse, options: Htt
 }
 
 /**
+ * Answers the unauthenticated health and status endpoints and the (token-guarded) metrics endpoint.
+ *
+ * @param pathname Request path.
+ * @param req Incoming request.
+ * @param res Response to write.
+ * @param options Server options.
+ * @returns True when the path was one of these endpoints and the response has been written.
+ */
+function serveOperational(pathname: string, req: IncomingMessage, res: ServerResponse, options: HttpServerOptions) {
+  if (pathname === HEALTH_PATH) {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok");
+    return true;
+  }
+
+  if (pathname === STATUS_PATH) {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        status: "ok",
+        version: options.version ?? "unknown",
+        uptimeSeconds: options.metrics?.uptimeSeconds()
+      })
+    );
+    return true;
+  }
+
+  if (pathname === METRICS_PATH && options.metrics) {
+    if (!authorize(req, res, options)) {
+      return true;
+    }
+
+    res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4" });
+    res.end(options.metrics.render(options.version ?? "unknown"));
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Checks the bearer token when one is configured; answers 401 itself when it is missing or wrong.
+ *
+ * @param req Incoming request.
+ * @param res Response to write on failure.
+ * @param options Server options.
+ * @returns True when the request may go on.
+ */
+function authorize(req: IncomingMessage, res: ServerResponse, options: HttpServerOptions): boolean {
+  if (options.token && !hasToken(req.headers.authorization, options.token)) {
+    sendError(res, 401, "Unauthorized", { "WWW-Authenticate": "Bearer" });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * A loopback server must not be reachable through a rebound DNS name; answers 403 itself otherwise.
+ *
+ * @param req Incoming request.
+ * @param res Response to write on failure.
+ * @param options Server options.
+ * @returns True when the Host header is acceptable.
+ */
+function checkHost(req: IncomingMessage, res: ServerResponse, options: HttpServerOptions): boolean {
+  const hostName = (req.headers.host ?? "").replace(/:\d+$/, "").toLowerCase();
+  if (isLoopback(options.host) && hostName && !isLoopback(hostName)) {
+    sendError(res, 403, "Forbidden host");
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Applies the rate limit per client address; answers 429 itself when it is exceeded.
+ *
+ * @param req Incoming request.
+ * @param res Response to write on failure.
+ * @param options Server options.
+ * @param limiter Per-address limiter.
+ * @returns True when the request is within the limit.
+ */
+function checkRateLimit(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: HttpServerOptions,
+  limiter: RateLimiter
+): boolean {
+  const retryAfter = limiter.hit(req.socket.remoteAddress ?? "unknown");
+  if (retryAfter > 0) {
+    options.metrics?.countRateLimited();
+    sendError(res, 429, "Too many requests", { "Retry-After": String(retryAfter) });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Routes one request: operational endpoints first, then the guarded /mcp endpoint.
+ *
+ * @param req Incoming request.
+ * @param res Response to write.
+ * @param options Server options.
+ * @param limiter Per-address limiter.
+ */
+async function route(req: IncomingMessage, res: ServerResponse, options: HttpServerOptions, limiter: RateLimiter) {
+  const url = new URL(req.url ?? "/", "http://localhost");
+
+  if (serveOperational(url.pathname, req, res, options)) {
+    return;
+  }
+
+  if (url.pathname !== MCP_PATH) {
+    return sendError(res, 404, "Not found");
+  }
+
+  res.on("finish", () => options.metrics?.countMcpRequest(res.statusCode));
+
+  // The rate limit comes after authentication, so unauthenticated traffic cannot use up anyone's allowance.
+  if (!checkHost(req, res, options) || !authorize(req, res, options) || !checkRateLimit(req, res, options, limiter)) {
+    return;
+  }
+
+  await handleMcp(req, res, options);
+}
+
+/**
+ * Turns an error raised while serving a request into an HTTP answer, or ends a response already started.
+ *
+ * @param res Response to write.
+ * @param error What was thrown; errors with a `status` (such as a bad body) keep it.
+ */
+function respondToFailure(res: ServerResponse, error: unknown): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+
+  const status = (error as { status?: number }).status ?? 500;
+  sendError(res, status, status === 500 ? "Internal server error" : errorMessage(error));
+}
+
+/**
  * Starts the Streamable HTTP server.
  *
  * @param options Bind address, token and server factory.
@@ -189,68 +336,7 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
   const limiter = new RateLimiter(options.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE, options.now);
 
   const server = createHttpServer((req, res) => {
-    void (async () => {
-      try {
-        const url = new URL(req.url ?? "/", "http://localhost");
-
-        if (url.pathname === HEALTH_PATH) {
-          res.writeHead(200, { "Content-Type": "text/plain" });
-          return void res.end("ok");
-        }
-
-        if (url.pathname === STATUS_PATH) {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          return void res.end(
-            JSON.stringify({
-              status: "ok",
-              version: options.version ?? "unknown",
-              uptimeSeconds: options.metrics?.uptimeSeconds()
-            })
-          );
-        }
-
-        if (url.pathname === METRICS_PATH && options.metrics) {
-          if (options.token && !hasToken(req.headers.authorization, options.token)) {
-            return sendError(res, 401, "Unauthorized", { "WWW-Authenticate": "Bearer" });
-          }
-
-          res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4" });
-          return void res.end(options.metrics.render(options.version ?? "unknown"));
-        }
-
-        if (url.pathname !== MCP_PATH) {
-          return sendError(res, 404, "Not found");
-        }
-
-        res.on("finish", () => options.metrics?.countMcpRequest(res.statusCode));
-
-        // A loopback server must not be reachable through a rebound DNS name.
-        const hostName = (req.headers.host ?? "").replace(/:\d+$/, "").toLowerCase();
-        if (isLoopback(options.host) && hostName && !isLoopback(hostName)) {
-          return sendError(res, 403, "Forbidden host");
-        }
-
-        if (options.token && !hasToken(req.headers.authorization, options.token)) {
-          return sendError(res, 401, "Unauthorized", { "WWW-Authenticate": "Bearer" });
-        }
-
-        // After authentication, so unauthenticated traffic cannot use up anyone's allowance.
-        const retryAfter = limiter.hit(req.socket.remoteAddress ?? "unknown");
-        if (retryAfter > 0) {
-          options.metrics?.countRateLimited();
-          return sendError(res, 429, "Too many requests", { "Retry-After": String(retryAfter) });
-        }
-
-        await handleMcp(req, res, options);
-      } catch (error) {
-        if (!res.headersSent) {
-          const status = (error as { status?: number }).status ?? 500;
-          sendError(res, status, status === 500 ? "Internal server error" : (error as Error).message);
-        } else {
-          res.end();
-        }
-      }
-    })();
+    route(req, res, options, limiter).catch((error: unknown) => respondToFailure(res, error));
   });
 
   await new Promise<void>((resolve, reject) => {

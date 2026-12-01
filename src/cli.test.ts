@@ -76,8 +76,9 @@ test("ensureGitIgnored appends once, keeps the existing content and handles a mi
 
 test("the wizard explains that it needs a terminal instead of hanging", async () => {
   const { spawn } = await import("node:child_process");
-  const { projectRoot } = await import("./server.js");
-  const child = spawn(process.execPath, [path.join(projectRoot, "dist", "cli", "add.js"), "--print"], {
+  const { fileURLToPath } = await import("node:url");
+  const addScript = fileURLToPath(new URL("./cli/add.js", import.meta.url));
+  const child = spawn(process.execPath, [addScript, "--print"], {
     env: { PATH: process.env.PATH, NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE },
     stdio: ["ignore", "pipe", "pipe"]
   });

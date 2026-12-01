@@ -1,7 +1,7 @@
 // End-to-end tests of the Jira tools (and the cross-cutting result format) through an in-memory MCP client.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BASE_URL, call, connect, downloadDir, json } from "./test-support.js";
@@ -54,6 +54,20 @@ test("lists every tool with an input schema", async () => {
     assert.equal(tool.annotations?.readOnlyHint, true, tool.name);
     assert.equal(tool.annotations?.openWorldHint, true, tool.name);
   }
+});
+
+test("the tools/list answer stays compact: no per-tool explanation of the untrusted flag, no nested section schemas", async () => {
+  const { client } = await connect({});
+  const { tools } = await client.listTools();
+
+  assert.ok(JSON.stringify({ tools }).length < 54_000, `tools/list is ${JSON.stringify({ tools }).length} bytes`);
+  for (const tool of tools) {
+    const untrusted = (tool.outputSchema?.properties as Record<string, { description?: string }>).untrusted;
+    assert.equal(untrusted?.description, undefined, tool.name);
+  }
+
+  const context = tools.find((tool) => tool.name === "jira_get_issue_context")!;
+  assert.ok(JSON.stringify(context.outputSchema).length < 1500);
 });
 
 test("custom fields are announced in the jira_get_issue description", async () => {
@@ -273,6 +287,35 @@ test("jira_download_attachment saves the file and inlines images", async () => {
   assert.equal(result.content[1].data, PNG.toString("base64"));
 });
 
+test("attachment ids that are not plain ids are refused before any request", async () => {
+  const { client, calls } = await connect(attachmentRoutes({}));
+
+  for (const attachmentId of ["../../x", "..", "10/../11", "a b"]) {
+    const jira = await call(client, "jira_download_attachment", { attachmentId });
+    assert.equal(jira.result.isError, true, attachmentId);
+    assert.match(jira.text, /Invalid attachmentId/);
+
+    const confluence = await call(client, "confluence_download_attachment", { attachmentId });
+    assert.equal(confluence.result.isError, true, attachmentId);
+    assert.match(confluence.text, /Invalid attachmentId/);
+  }
+
+  assert.equal(calls.length, 0);
+});
+
+test("a symlink planted at the default download target is not followed out of the directory", async (t) => {
+  const outside = await mkdtemp(path.join(os.tmpdir(), "jira-mcp-outside-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await symlink(path.join(outside, "victim.png"), path.join(downloadDir, "10-my_shot.png"));
+  const { client } = await connect(attachmentRoutes({}));
+
+  const { result, text } = await call(client, "jira_download_attachment", { attachmentId: "10" });
+
+  assert.equal(result.isError, true);
+  assert.match(text, /must be inside the download directory/);
+  await assert.rejects(readFile(path.join(outside, "victim.png")));
+});
+
 test("jira_download_attachment with inline:false returns only text", async () => {
   const { client } = await connect(attachmentRoutes({}));
   const { result } = await call(client, "jira_download_attachment", { attachmentId: "10", inline: false });
@@ -317,14 +360,12 @@ test("jira_download_attachment resolves a relative output path inside the downlo
   assert.deepEqual(await readFile(path.join(downloadDir, "nested", "shot.png")), PNG);
 });
 
-test("jira_download_attachment accepts directories listed in JIRA_ATTACHMENT_ROOTS", async (t) => {
+test("jira_download_attachment accepts the extra directories it was configured with", async (t) => {
   const extra = await mkdtemp(path.join(os.tmpdir(), "jira-mcp-root-"));
-  process.env.JIRA_ATTACHMENT_ROOTS = extra;
   t.after(async () => {
-    delete process.env.JIRA_ATTACHMENT_ROOTS;
     await rm(extra, { recursive: true, force: true });
   });
-  const { client } = await connect(attachmentRoutes({}));
+  const { client } = await connect(attachmentRoutes({}), {}, { limits: { attachmentRoots: [extra] } });
 
   const { result } = await call(client, "jira_download_attachment", {
     attachmentId: "10",
@@ -347,6 +388,51 @@ test("structured results carry the untrusted mark when they hold third-party tex
 
   const fields = await call(client, "jira_list_fields", {});
   assert.equal(fields.result.structuredContent.untrusted, undefined);
+});
+
+test("with an allowlist the attachment's metadata comes from the issue's listing, in one request", async () => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const { client, calls } = await connect(
+    {
+      "/rest/api/3/issue/ABC-1": () =>
+        json({
+          key: "ABC-1",
+          fields: { attachment: [{ id: "10", filename: "my shot.png", mimeType: "image/png", size: png.length }] }
+        }),
+      "/rest/api/3/attachment/content/10": () =>
+        new Response(png, { headers: { "content-type": "image/png", "content-length": String(png.length) } })
+    },
+    { allowedProjects: ["ABC"] }
+  );
+
+  const { result, text } = await call(client, "jira_download_attachment", {
+    attachmentId: "10",
+    issueKey: "ABC-1",
+    inline: false
+  });
+
+  assert.notEqual(result.isError, true);
+  assert.match(text, /Saved my shot.png \(image\/png, 4 bytes\)/);
+  assert.deepEqual(
+    calls.map((entry) => entry.url.pathname),
+    ["/rest/api/3/issue/ABC-1", "/rest/api/3/attachment/content/10"]
+  );
+});
+
+test("with an allowlist an oversized attachment is refused from the listing alone", async () => {
+  const { client, calls } = await connect(
+    {
+      "/rest/api/3/issue/ABC-1": () =>
+        json({ key: "ABC-1", fields: { attachment: [{ id: "10", filename: "big.bin", size: 200 * 1024 * 1024 }] } })
+    },
+    { allowedProjects: ["ABC"] }
+  );
+
+  const { result, text } = await call(client, "jira_download_attachment", { attachmentId: "10", issueKey: "ABC-1" });
+
+  assert.equal(result.isError, true);
+  assert.match(text, /above the .*-byte limit/);
+  assert.equal(calls.length, 1);
 });
 
 test("jira_download_attachment refuses oversized files before downloading", async () => {
@@ -541,6 +627,61 @@ test("jira_get_changelog lists changes newest first and filters by field", async
   assert.match(status.text, /In Progress → Done/);
   assert.doesNotMatch(status.text, /assignee/);
   assert.equal(calls[0].url.searchParams.get("startAt"), "0");
+});
+
+test("jira_get_changelog reads only the tail of a long history, newest first", async () => {
+  const total = 250;
+  const entry = (index: number) => ({
+    id: String(index),
+    created: "2026-09-01T10:00:00.000+0000",
+    items: [{ field: "status", fromString: `s${index}`, toString: `s${index + 1}` }]
+  });
+  const { client, calls } = await connect({
+    "/rest/api/3/issue/ABC-1/changelog": (url) => {
+      const start = Number(url.searchParams.get("startAt"));
+      const size = Math.min(Number(url.searchParams.get("maxResults")), total - start);
+      return json({ total, values: Array.from({ length: size }, (_, i) => entry(start + i)) });
+    }
+  });
+
+  const { text } = await call(client, "jira_get_changelog", { issueKey: "ABC-1", limit: 3 });
+
+  assert.match(text, /showing 3 of 250 changes \(newest first\)/);
+  assert.ok(text.indexOf("s249 → s250") < text.indexOf("s247 → s248"), "newest change comes first");
+  assert.doesNotMatch(text, /s246 → s247/);
+  assert.deepEqual(
+    calls.map((request) => [request.url.searchParams.get("startAt"), request.url.searchParams.get("maxResults")]),
+    [
+      ["0", "100"],
+      ["247", "3"]
+    ]
+  );
+
+  // A field filter has to see the whole history.
+  calls.length = 0;
+  await call(client, "jira_get_changelog", { issueKey: "ABC-1", field: "status", limit: 3 });
+  assert.equal(calls.length, 3);
+});
+
+test("jira_get_changelog without a total in the answer walks the whole history instead of showing the oldest", async () => {
+  const entries = Array.from({ length: 130 }, (_, i) => ({
+    id: String(i),
+    created: "2026-09-01T10:00:00.000+0000",
+    items: [{ field: "status", fromString: `s${i}`, toString: `s${i + 1}` }]
+  }));
+  const { client } = await connect({
+    "/rest/api/3/issue/ABC-1/changelog": (url) => {
+      const start = Number(url.searchParams.get("startAt"));
+      const page = entries.slice(start, start + 100);
+      return json({ isLast: start + 100 >= entries.length, values: page });
+    }
+  });
+
+  const { text } = await call(client, "jira_get_changelog", { issueKey: "ABC-1", limit: 2 });
+
+  assert.match(text, /showing 2 of 130 changes/);
+  assert.match(text, /s129 → s130/);
+  assert.doesNotMatch(text, /s99 → s100/);
 });
 
 test("jira_get_worklogs sums the logged time", async () => {
@@ -789,12 +930,9 @@ test("issueCacheTtlMs 0 sends every read to Jira", async () => {
   assert.equal(calls.length, 2);
 });
 
-test("long Markdown results are cut by JIRA_MAX_RESPONSE_CHARS, raw JSON is not", async () => {
-  const previous = process.env.JIRA_MAX_RESPONSE_CHARS;
-  process.env.JIRA_MAX_RESPONSE_CHARS = "500";
-
-  try {
-    const { client } = await connect({
+test("long Markdown results are cut at the configured size cap, raw JSON is not", async () => {
+  const { client } = await connect(
+    {
       "/rest/api/3/search/jql": () =>
         json({
           issues: Array.from({ length: 40 }, (_, i) => ({
@@ -802,22 +940,38 @@ test("long Markdown results are cut by JIRA_MAX_RESPONSE_CHARS, raw JSON is not"
             fields: { summary: `A fairly long summary to fill the table row number ${i + 1}` }
           }))
         })
-    });
+    },
+    {},
+    { limits: { maxResponseChars: 500 } }
+  );
 
-    const markdown = await call(client, "jira_search_issues", { jql: "project = ABC" });
-    assert.match(markdown.text, /\[Truncated: showing \d+ of \d+ characters/);
-    assert.match(markdown.text, /untrusted data/);
-    assert.ok(markdown.text.length < 1200);
+  const markdown = await call(client, "jira_search_issues", { jql: "project = ABC" });
+  assert.match(markdown.text, /\[Truncated: showing \d+ of \d+ characters/);
+  assert.match(markdown.text, /untrusted data/);
+  assert.ok(markdown.text.length < 1200);
 
-    const raw = await call(client, "jira_search_issues", { jql: "project = ABC", raw: true });
-    assert.equal(JSON.parse(raw.text).issues.length, 40);
-  } finally {
-    if (previous === undefined) {
-      delete process.env.JIRA_MAX_RESPONSE_CHARS;
-    } else {
-      process.env.JIRA_MAX_RESPONSE_CHARS = previous;
-    }
-  }
+  const raw = await call(client, "jira_search_issues", { jql: "project = ABC", raw: true });
+  assert.equal(JSON.parse(raw.text).issues.length, 40);
+});
+
+test("structuredContent of an issue with a huge description is cut like the Markdown, but not in raw mode", async () => {
+  const description = {
+    type: "doc",
+    version: 1,
+    content: [{ type: "paragraph", content: [{ type: "text", text: "word ".repeat(40_000) }] }]
+  };
+  const { client } = await connect({
+    "/rest/api/3/issue/ABC-1": () => json({ key: "ABC-1", fields: { summary: "Big", description } })
+  });
+
+  const markdown = await call(client, "jira_get_issue", { issueKey: "ABC-1" });
+  const cut = markdown.result.structuredContent.description;
+  assert.match(markdown.text, /\[Truncated: showing/);
+  assert.ok(cut.length < 61_000, `description has ${cut.length} characters`);
+  assert.match(cut, /\[Truncated: showing \d+ of \d+ characters\.\]$/);
+
+  const raw = await call(client, "jira_get_issue", { issueKey: "ABC-1", raw: true });
+  assert.ok(raw.result.structuredContent.description.length > 190_000);
 });
 
 test("jira_get_issue_context gathers the issue, comments, history, links and linked page excerpts", async () => {

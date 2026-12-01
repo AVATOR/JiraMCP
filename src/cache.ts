@@ -8,11 +8,18 @@ const MAX_ENTRIES = 500;
 
 /**
  * TTL cache for reference data (fields, projects, spaces, current user) and short-lived issue reads.
+ * When full it drops the least recently used entry; expired entries are purged on every write.
  */
 export class ReferenceCache {
+  // A Map iterates in insertion order; hits are re-inserted, so the first key is the least recently used.
   private readonly entries = new Map<string, { expires: number; value: Promise<unknown> }>();
 
   constructor(private readonly ttlMs: number = REFERENCE_CACHE_TTL_MS) {}
+
+  /** Number of entries currently held, expired ones included until the next write purges them. */
+  get size(): number {
+    return this.entries.size;
+  }
 
   /**
    * Caches the promise, so concurrent callers share one request; failures are not kept.
@@ -24,12 +31,16 @@ export class ReferenceCache {
   get<T>(key: string, load: () => Promise<T>): Promise<T> {
     const hit = this.entries.get(key);
     if (hit && hit.expires > Date.now()) {
+      // Reading counts as use: move the entry to the most recent position.
+      this.entries.delete(key);
+      this.entries.set(key, hit);
       return hit.value as Promise<T>;
     }
 
     const value = load();
     if (this.ttlMs > 0) {
-      this.evict();
+      this.entries.delete(key);
+      this.makeRoom();
       const entry = { expires: Date.now() + this.ttlMs, value };
       this.entries.set(key, entry);
       value.catch(() => {
@@ -42,12 +53,8 @@ export class ReferenceCache {
     return value;
   }
 
-  /** Drops expired entries and, when still full, the oldest ones. */
-  private evict(): void {
-    if (this.entries.size < MAX_ENTRIES) {
-      return;
-    }
-
+  /** Purges expired entries, then drops the least recently used ones until one more entry fits. */
+  private makeRoom(): void {
     const now = Date.now();
     for (const [key, entry] of this.entries) {
       if (entry.expires <= now) {
@@ -55,7 +62,6 @@ export class ReferenceCache {
       }
     }
 
-    // Maps iterate in insertion order, so the first keys are the oldest.
     for (const key of this.entries.keys()) {
       if (this.entries.size < MAX_ENTRIES) {
         break;

@@ -5,10 +5,11 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { projectRoot } from "./server.js";
+import { fileURLToPath } from "node:url";
 import { installFakeSecurity } from "./test-support.js";
 
-const entryPoint = path.join(projectRoot, "dist", "index.js");
+// The compiled sibling of the server: tests run from dist-test/, so this is not the published dist/.
+const entryPoint = fileURLToPath(new URL("./index.js", import.meta.url));
 
 type Run = { code: number | null; stderr: string };
 
@@ -91,16 +92,16 @@ test("without JIRA_API_TOKEN the token is read from the Keychain item, and a mis
     const keychain = {
       ...fake.env,
       JIRA_API_TOKEN: "",
-      JIRA_API_TOKEN_KEYCHAIN: "jira-mcp:example",
+      JIRA_API_TOKEN_KEYCHAIN: "jira-mcp:example.atlassian.net",
       MCP_TRANSPORT: "http",
       MCP_HTTP_PORT: "0"
     };
 
     const missing = await run(keychain);
     assert.equal(missing.code, 1);
-    assert.match(missing.stderr, /service "jira-mcp:example", account "me@example\.com"/);
+    assert.match(missing.stderr, /service "jira-mcp:example.atlassian.net", account "me@example\.com"/);
 
-    await fake.put("jira-mcp:example", "me@example.com", "from-keychain");
+    await fake.put("jira-mcp:example.atlassian.net", "me@example.com", "from-keychain");
     const started = await run(keychain, /listening on/);
     assert.match(started.stderr, /listening on/);
 

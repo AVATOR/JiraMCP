@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { writeFile, mkdir, access } from "node:fs/promises";
+import { writeFile, mkdir, access, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,7 @@ import { keychainServiceFor, storeKeychainToken } from "../keychain.js";
 import { ensureGitIgnored, getIn, readJson, targets } from "./config-files.js";
 import { runList, runRemove } from "./manage.js";
 import { ask, confirm, log, select, styles } from "./prompt.js";
+import { errorMessage } from "../errors.js";
 
 const PACKAGE_NAME = "jira-readonly-mcp";
 const MIN_NODE_MAJOR = 20;
@@ -64,6 +65,26 @@ async function exists(file: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * The version of this package, so generated configs run exactly the release that wrote them: an
+ * unpinned `npx -y` would start whatever is newest on the registry at every client launch, with
+ * the API token in its environment.
+ *
+ * @returns The package name with its version ("jira-readonly-mcp@0.3.0"); the bare name when package.json cannot be read.
+ */
+async function pinnedPackage(): Promise<string> {
+  try {
+    const file = path.resolve(fileURLToPath(import.meta.url), "..", "..", "..", "package.json");
+    const { version } = JSON.parse(await readFile(file, "utf8")) as { version?: unknown };
+
+    return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version)
+      ? `${PACKAGE_NAME}@${version}`
+      : PACKAGE_NAME;
+  } catch {
+    return PACKAGE_NAME;
   }
 }
 
@@ -136,7 +157,7 @@ async function pickCustomFields(baseUrl: string, email: string, apiToken: string
   try {
     fields = await jiraGet<Field[]>(baseUrl, email, apiToken, "/rest/api/3/field");
   } catch (error) {
-    log.warn(`Could not read the field list (${(error as Error).message}).`);
+    log.warn(`Could not read the field list (${errorMessage(error)}).`);
     return "";
   }
 
@@ -210,7 +231,7 @@ async function buildEntry(
       authenticated = true;
       break;
     } catch (error) {
-      log.error(`Jira rejected the credentials: ${(error as Error).message}`);
+      log.error(`Jira rejected the credentials: ${errorMessage(error)}`);
 
       if (!(await confirm("Try again?", true))) {
         if (!(await confirm("Save the configuration anyway?", false))) {
@@ -229,7 +250,7 @@ async function buildEntry(
       await jiraGet(baseUrl, email, apiToken, "/wiki/rest/api/space?limit=1");
       log.success("Confluence is reachable with this token.");
     } catch (error) {
-      log.note(`Confluence check failed (${(error as Error).message}) — the Confluence tools may return errors.`);
+      log.note(`Confluence check failed (${errorMessage(error)}) — the Confluence tools may return errors.`);
     }
   }
 
@@ -274,11 +295,12 @@ async function buildEntry(
   }
 
   const localEntry = printOnly ? undefined : await findLocalCheckout();
-  let entry: ServerEntry = { type: "stdio", command: "npx", args: ["-y", PACKAGE_NAME], env };
+  const npxPackage = await pinnedPackage();
+  let entry: ServerEntry = { type: "stdio", command: "npx", args: ["-y", npxPackage], env };
 
   if (localEntry) {
     const launcher = await select("How should the server be launched?", [
-      { value: `npx ${PACKAGE_NAME}`, hint: "always runs the published package, survives moving this folder" },
+      { value: `npx ${npxPackage}`, hint: "runs this published release, survives moving this folder" },
       { value: `this checkout (${localEntry})`, hint: "runs your local build, needs npm run build after changes" }
     ]);
 
@@ -398,6 +420,6 @@ async function main() {
 
 main().catch((error) => {
   log.blank();
-  log.error((error as Error).message);
+  log.error(errorMessage(error));
   process.exit(1);
 });

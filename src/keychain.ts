@@ -2,6 +2,7 @@
 // It goes through the system `security` tool (never a shell), so there is no native dependency.
 
 import { spawn } from "node:child_process";
+import { errorMessage } from "./errors.js";
 
 /**
  * Runs `security` with the arguments and optional stdin, resolving with stdout.
@@ -59,6 +60,34 @@ export function keychainServiceFor(baseUrl: string): string {
 }
 
 /**
+ * Explains why a Keychain service may not be read for a Jira site. The service must be the one
+ * the wizard derives from the site (`jira-mcp:<host>`): a config file or `.env` that comes with a
+ * cloned repository could otherwise name any Keychain item and point the base URL at a server
+ * of its own, which would then receive that item's secret in the Basic auth header.
+ *
+ * @param service Keychain service name (JIRA_API_TOKEN_KEYCHAIN).
+ * @param baseUrl Jira site URL the token would be sent to.
+ * @returns A message describing the mismatch, or undefined when the service belongs to the site.
+ */
+export function keychainServiceProblem(service: string, baseUrl: string | undefined): string | undefined {
+  if (!baseUrl?.trim()) {
+    return "JIRA_BASE_URL is required to use JIRA_API_TOKEN_KEYCHAIN";
+  }
+
+  let expected: string;
+
+  try {
+    expected = keychainServiceFor(baseUrl.trim());
+  } catch {
+    return `JIRA_BASE_URL is not a valid URL: ${baseUrl}`;
+  }
+
+  return service === expected
+    ? undefined
+    : `the Keychain service "${service}" does not belong to ${baseUrl.trim()}; expected "${expected}". Store the token with \`jira-mcp-add --keychain\`.`;
+}
+
+/**
  * Reads the API token from the Keychain.
  *
  * @param service Keychain service name (JIRA_API_TOKEN_KEYCHAIN).
@@ -77,7 +106,7 @@ export async function readKeychainToken(
     output = await run(["find-generic-password", "-s", service, "-a", account, "-w"]);
   } catch (error) {
     throw new Error(
-      `Cannot read the API token from the macOS Keychain (service "${service}", account "${account}"): ${(error as Error).message}. Store it with \`jira-mcp-add --keychain\`.`,
+      `Cannot read the API token from the macOS Keychain (service "${service}", account "${account}"): ${errorMessage(error)}. Store it with \`jira-mcp-add --keychain\`.`,
       { cause: error }
     );
   }
@@ -116,7 +145,7 @@ export async function storeKeychainToken(
   try {
     await run(["-i"], command);
   } catch (error) {
-    throw new Error(`Cannot store the token in the macOS Keychain: ${(error as Error).message}`, { cause: error });
+    throw new Error(`Cannot store the token in the macOS Keychain: ${errorMessage(error)}`, { cause: error });
   }
 
   // The exit status of `security -i` does not reflect a failed command, so read the item back.
@@ -142,7 +171,7 @@ export async function deleteKeychainToken(
     await run(["delete-generic-password", "-s", service, "-a", account]);
     return true;
   } catch (error) {
-    if (/could not be found/i.test((error as Error).message)) {
+    if (/could not be found/i.test(errorMessage(error))) {
       return false;
     }
 
@@ -175,6 +204,12 @@ export async function resolveApiToken(
     throw new Error(
       "Missing required environment variable: JIRA_API_TOKEN (or JIRA_API_TOKEN_KEYCHAIN to read it from the macOS Keychain)"
     );
+  }
+
+  const problem = keychainServiceProblem(service, env.JIRA_BASE_URL);
+
+  if (problem) {
+    throw new Error(`Refusing to read the Keychain: ${problem}`);
   }
 
   return read(service, email);

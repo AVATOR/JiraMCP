@@ -6,8 +6,13 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { baseUrlProblem, basicAuthHeader } from "./auth.js";
 import type { JsonValue } from "./types.js";
+import { errorMessage } from "./errors.js";
 
-const REQUEST_TIMEOUT_MS = 30_000;
+// How long a request may wait for the response headers. JSON calls also read their body within
+// this budget; downloads stream their body afterwards under the idle timeout below.
+export const REQUEST_TIMEOUT_MS = 30_000;
+// A download is cut off when no bytes arrive for this long, however large the file still is.
+export const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 3;
 // Everything one request may spend, retries and waiting included. MCP clients typically give up
 // after about a minute, so a longer budget only burns Atlassian quota for an answer nobody reads.
@@ -24,6 +29,20 @@ export type HttpConfig = {
   baseUrl: string;
   email: string;
   apiToken: string;
+};
+
+/** Timeouts that tests shorten; production uses the defaults above. */
+export type HttpTimeouts = {
+  /** Wait for response headers (and, for JSON calls, the body). */
+  requestMs?: number;
+  /** Longest pause between two chunks of a download. */
+  downloadIdleMs?: number;
+};
+
+/** How `send` treats the request timeout. */
+type SendOptions = {
+  /** The timeout covers the headers only; the caller streams the body and guards it itself. */
+  headersOnly?: boolean;
 };
 
 /**
@@ -59,6 +78,44 @@ export function retryDelayMs(response: Response, attempt: number): number {
   return 1000 * 2 ** attempt;
 }
 
+/**
+ * An abort signal that fires after the given time unless stopped; used to bound the wait for
+ * response headers without also cutting off a body that is still flowing.
+ *
+ * @param ms Time to wait for the headers.
+ * @returns The signal and a function that disarms it once the headers are in.
+ */
+function headersTimeout(ms: number): { signal: AbortSignal; stop: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  }, ms);
+  return { signal: controller.signal, stop: () => clearTimeout(timer) };
+}
+
+/**
+ * Releases the connection of a response nobody will read; a body that stays unread holds it open.
+ *
+ * @param response Response whose body is not needed.
+ */
+async function discardBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Nothing useful to do when cancelling fails: the response is being thrown away anyway.
+  }
+}
+
+/**
+ * Keeps only the start of a response body for error messages; error pages can be full HTML documents.
+ *
+ * @param text Response body.
+ * @returns The body, cut to MAX_ERROR_BODY_CHARS.
+ */
+function trimBody(text: string): string {
+  return text.length > MAX_ERROR_BODY_CHARS ? `${text.slice(0, MAX_ERROR_BODY_CHARS)}…` : text;
+}
+
 // Endpoints that take a POST body but only read data (Jira cannot express them as a GET).
 const READ_ONLY_POST_PATHS = new Set(["/rest/api/3/search/approximate-count"]);
 
@@ -74,7 +131,8 @@ export class AtlassianHttp {
     config: HttpConfig,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly debugLog?: (line: string) => void,
-    private readonly observe?: (event: UpstreamEvent) => void
+    private readonly observe?: (event: UpstreamEvent) => void,
+    private readonly timeouts: HttpTimeouts = {}
   ) {
     const problem = baseUrlProblem(config.baseUrl);
     if (problem) {
@@ -102,15 +160,19 @@ export class AtlassianHttp {
    * @param url Request URL.
    * @param accept Accept header value.
    * @param body JSON body; when given the request is a POST, which callers may only do for allowlisted read endpoints.
+   * @param options Timeout handling; by default the timeout also covers reading the body.
    * @returns The response, after retries.
    */
-  private async send(url: URL, accept: string, body?: string): Promise<Response> {
+  private async send(url: URL, accept: string, body?: string, options: SendOptions = {}): Promise<Response> {
     const method = body === undefined ? "GET" : "POST";
     const deadline = Date.now() + REQUEST_DEADLINE_MS;
+    const requestMs = this.timeouts.requestMs ?? REQUEST_TIMEOUT_MS;
 
     for (let attempt = 0; ; attempt++) {
       const started = Date.now();
       let response: Response;
+      const timeoutMs = Math.max(1, Math.min(requestMs, deadline - Date.now()));
+      const limit = options.headersOnly ? headersTimeout(timeoutMs) : undefined;
 
       try {
         response = await this.fetchImpl(url, {
@@ -122,10 +184,12 @@ export class AtlassianHttp {
           },
           body,
           redirect: "follow",
-          signal: AbortSignal.timeout(Math.max(1, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now())))
+          signal: limit ? limit.signal : AbortSignal.timeout(timeoutMs)
         });
+        limit?.stop();
       } catch (error) {
-        this.log(method, url, `failed: ${error instanceof Error ? error.message : String(error)}`, started, attempt);
+        limit?.stop();
+        this.log(method, url, `failed: ${errorMessage(error)}`, started, attempt);
         this.observe?.({ outcome: "error", retry: attempt > 0, durationMs: Date.now() - started });
         throw error;
       }
@@ -138,7 +202,7 @@ export class AtlassianHttp {
 
         // Waiting would run past the deadline: hand the failure to the caller now instead of sleeping.
         if (Date.now() + delay < deadline) {
-          await response.body?.cancel();
+          await discardBody(response);
           await sleep(delay);
           continue;
         }
@@ -170,7 +234,7 @@ export class AtlassianHttp {
    *
    * @param path API path starting with /.
    * @param query Query parameters.
-   * @returns Parsed JSON, or text for non-JSON responses.
+   * @returns Parsed JSON; a 2xx response that is not JSON (an HTML login page, say) throws.
    */
   async get<T = JsonValue>(path: string, query?: Record<string, string>): Promise<T> {
     const url = new URL(`${this.baseUrl}${path}`);
@@ -189,7 +253,7 @@ export class AtlassianHttp {
    *
    * @param path API path; must be in the read-only POST allowlist.
    * @param body JSON-serializable request body.
-   * @returns Parsed JSON, or text for non-JSON responses.
+   * @returns Parsed JSON; a 2xx response that is not JSON throws.
    */
   async postRead<T = JsonValue>(path: string, body: unknown): Promise<T> {
     if (!READ_ONLY_POST_PATHS.has(path)) {
@@ -201,22 +265,28 @@ export class AtlassianHttp {
   }
 
   /**
-   * Turns a response into parsed JSON (or text), throwing on non-2xx statuses.
+   * Turns a response into parsed JSON, throwing on non-2xx statuses and on bodies that are not JSON.
+   * A 200 with an HTML sign-in or SSO page must never be handed to callers as if it were data.
    *
    * @param response Response to read.
    * @param path API path, used in the error message.
-   * @returns Parsed JSON, or text for non-JSON responses.
+   * @returns The parsed JSON body.
    */
   private async parse<T>(response: Response, path: string): Promise<T> {
+    const text = await response.text();
+
     if (!response.ok) {
-      // Error pages can be full HTML documents; keep only the start of them.
-      const text = await response.text();
-      const detail = text.length > MAX_ERROR_BODY_CHARS ? `${text.slice(0, MAX_ERROR_BODY_CHARS)}…` : text;
-      throw new Error(`Jira request failed (${response.status} ${response.statusText}) for ${path}: ${detail}`);
+      throw new Error(
+        `${path.startsWith("/wiki/") ? "Confluence" : "Jira"} request failed (${response.status} ${response.statusText}) for ${path}: ${trimBody(text)}`
+      );
     }
 
-    const contentType = response.headers.get("content-type") ?? "";
-    return (contentType.includes("application/json") ? await response.json() : await response.text()) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      const contentType = response.headers.get("content-type") ?? "none";
+      throw new Error(`Unexpected non-JSON response from ${path} (content-type ${contentType}): ${trimBody(text)}`);
+    }
   }
 
   /**
@@ -236,24 +306,37 @@ export class AtlassianHttp {
     target: string,
     overwrite: boolean
   ): Promise<{ bytes: number; mimeType: string }> {
-    const response = await this.fetchWithRetry(new URL(`${this.baseUrl}${path}`), "*/*");
+    // Only the wait for the headers is timed; the body can legitimately take minutes.
+    const response = await this.send(new URL(`${this.baseUrl}${path}`), "*/*", undefined, { headersOnly: true });
 
     if (!response.ok) {
+      await discardBody(response);
       throw new Error(`Attachment download failed (${response.status} ${response.statusText}) for ${label}`);
     }
 
     const length = Number(response.headers.get("content-length"));
     if (Number.isFinite(length) && length > MAX_DOWNLOAD_BYTES) {
-      await response.body?.cancel();
+      await discardBody(response);
       throw new Error(`Attachment ${label} is ${length} bytes, above the ${MAX_DOWNLOAD_BYTES}-byte limit`);
     }
 
     const mimeType = (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0].trim();
+    const idleMs = this.timeouts.downloadIdleMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
     let bytes = 0;
+    let idleTimer: NodeJS.Timeout | undefined;
+
+    // A stalled transfer is cut off; every chunk that arrives restarts the clock.
+    const armIdleTimer = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        limiter.destroy(new Error(`Attachment ${label} stalled: no data for ${Math.round(idleMs / 1000)} s`));
+      }, idleMs);
+    };
 
     // The announced length can be missing or wrong, so the limit is enforced on the stream too.
     const limiter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
+        armIdleTimer();
         bytes += chunk.length;
         callback(
           bytes > MAX_DOWNLOAD_BYTES
@@ -265,6 +348,7 @@ export class AtlassianHttp {
     });
 
     try {
+      armIdleTimer();
       await pipeline(
         response.body ? Readable.fromWeb(response.body as WebReadableStream) : Readable.from([]),
         limiter,
@@ -278,6 +362,8 @@ export class AtlassianHttp {
       // Do not leave a truncated file behind.
       await unlink(target).catch(() => undefined);
       throw error;
+    } finally {
+      clearTimeout(idleTimer);
     }
 
     return { bytes, mimeType };

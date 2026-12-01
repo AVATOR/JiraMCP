@@ -3,6 +3,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { errorMessage } from "../errors.js";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -76,7 +77,7 @@ export async function readJson(file: string): Promise<JsonObject> {
       return {};
     }
 
-    throw new Error(`Cannot parse ${file}: ${(error as Error).message}`, { cause: error });
+    throw new Error(`Cannot parse ${file}: ${errorMessage(error)}`, { cause: error });
   }
 }
 
