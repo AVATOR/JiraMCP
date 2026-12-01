@@ -38,16 +38,39 @@ test("ReferenceCache with TTL 0 never caches", async () => {
   assert.equal(loads, 2);
 });
 
-test("AtlassianHttp strips the trailing slash and returns plain text for non-JSON bodies", async () => {
+test("AtlassianHttp strips the trailing slash and parses the JSON body", async () => {
   const seen: string[] = [];
   const fetchImpl = ((input: URL) => {
     seen.push(input.href);
-    return Promise.resolve(new Response("plain body", { headers: { "content-type": "text/plain" } }));
+    return Promise.resolve(new Response('{"ok":true}', { headers: { "content-type": "application/json" } }));
   }) as unknown as typeof fetch;
   const http = new AtlassianHttp({ baseUrl: "https://x.atlassian.net/", email: "a@b.c", apiToken: "t" }, fetchImpl);
 
-  assert.equal(await http.get<string>("/rest/api/3/thing", { a: "1" }), "plain body");
+  assert.deepEqual(await http.get<{ ok: boolean }>("/rest/api/3/thing", { a: "1" }), { ok: true });
   assert.deepEqual(seen, ["https://x.atlassian.net/rest/api/3/thing?a=1"]);
+});
+
+test("AtlassianHttp rejects a 2xx response that is not JSON, such as an HTML sign-in page", async () => {
+  const html = `<html><body>Sign in${"!".repeat(2000)}</body></html>`;
+  const fetchImpl = (() =>
+    Promise.resolve(new Response(html, { headers: { "content-type": "text/html" } }))) as unknown as typeof fetch;
+  const http = new AtlassianHttp({ baseUrl: "https://x.atlassian.net", email: "a@b.c", apiToken: "t" }, fetchImpl);
+
+  for (const call of [
+    () => http.get("/rest/api/3/myself"),
+    () => http.postRead("/rest/api/3/search/approximate-count", {})
+  ]) {
+    await assert.rejects(call(), (error: Error) => {
+      assert.match(
+        error.message,
+        /Unexpected non-JSON response from \/rest\/api\/3\/(myself|search\/approximate-count)/
+      );
+      assert.match(error.message, /content-type text\/html/);
+      assert.match(error.message, /<html><body>Sign in/);
+      assert.ok(error.message.length < 1300, "the body is trimmed");
+      return true;
+    });
+  }
 });
 
 test("AtlassianHttp only ever issues GET requests", async () => {

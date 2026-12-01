@@ -59,6 +59,16 @@ export function retryDelayMs(response: Response, attempt: number): number {
   return 1000 * 2 ** attempt;
 }
 
+/**
+ * Keeps only the start of a response body for error messages; error pages can be full HTML documents.
+ *
+ * @param text Response body.
+ * @returns The body, cut to MAX_ERROR_BODY_CHARS.
+ */
+function trimBody(text: string): string {
+  return text.length > MAX_ERROR_BODY_CHARS ? `${text.slice(0, MAX_ERROR_BODY_CHARS)}…` : text;
+}
+
 // Endpoints that take a POST body but only read data (Jira cannot express them as a GET).
 const READ_ONLY_POST_PATHS = new Set(["/rest/api/3/search/approximate-count"]);
 
@@ -170,7 +180,7 @@ export class AtlassianHttp {
    *
    * @param path API path starting with /.
    * @param query Query parameters.
-   * @returns Parsed JSON, or text for non-JSON responses.
+   * @returns Parsed JSON; a 2xx response that is not JSON (an HTML login page, say) throws.
    */
   async get<T = JsonValue>(path: string, query?: Record<string, string>): Promise<T> {
     const url = new URL(`${this.baseUrl}${path}`);
@@ -189,7 +199,7 @@ export class AtlassianHttp {
    *
    * @param path API path; must be in the read-only POST allowlist.
    * @param body JSON-serializable request body.
-   * @returns Parsed JSON, or text for non-JSON responses.
+   * @returns Parsed JSON; a 2xx response that is not JSON throws.
    */
   async postRead<T = JsonValue>(path: string, body: unknown): Promise<T> {
     if (!READ_ONLY_POST_PATHS.has(path)) {
@@ -201,22 +211,26 @@ export class AtlassianHttp {
   }
 
   /**
-   * Turns a response into parsed JSON (or text), throwing on non-2xx statuses.
+   * Turns a response into parsed JSON, throwing on non-2xx statuses and on bodies that are not JSON.
+   * A 200 with an HTML sign-in or SSO page must never be handed to callers as if it were data.
    *
    * @param response Response to read.
    * @param path API path, used in the error message.
-   * @returns Parsed JSON, or text for non-JSON responses.
+   * @returns The parsed JSON body.
    */
   private async parse<T>(response: Response, path: string): Promise<T> {
+    const text = await response.text();
+
     if (!response.ok) {
-      // Error pages can be full HTML documents; keep only the start of them.
-      const text = await response.text();
-      const detail = text.length > MAX_ERROR_BODY_CHARS ? `${text.slice(0, MAX_ERROR_BODY_CHARS)}…` : text;
-      throw new Error(`Jira request failed (${response.status} ${response.statusText}) for ${path}: ${detail}`);
+      throw new Error(`Jira request failed (${response.status} ${response.statusText}) for ${path}: ${trimBody(text)}`);
     }
 
-    const contentType = response.headers.get("content-type") ?? "";
-    return (contentType.includes("application/json") ? await response.json() : await response.text()) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      const contentType = response.headers.get("content-type") ?? "none";
+      throw new Error(`Unexpected non-JSON response from ${path} (content-type ${contentType}): ${trimBody(text)}`);
+    }
   }
 
   /**
