@@ -93,6 +93,19 @@ function headersTimeout(ms: number): { signal: AbortSignal; stop: () => void } {
 }
 
 /**
+ * Releases the connection of a response nobody will read; a body that stays unread holds it open.
+ *
+ * @param response Response whose body is not needed.
+ */
+async function discardBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Nothing useful to do when cancelling fails: the response is being thrown away anyway.
+  }
+}
+
+/**
  * Keeps only the start of a response body for error messages; error pages can be full HTML documents.
  *
  * @param text Response body.
@@ -188,7 +201,7 @@ export class AtlassianHttp {
 
         // Waiting would run past the deadline: hand the failure to the caller now instead of sleeping.
         if (Date.now() + delay < deadline) {
-          await response.body?.cancel();
+          await discardBody(response);
           await sleep(delay);
           continue;
         }
@@ -294,12 +307,13 @@ export class AtlassianHttp {
     const response = await this.send(new URL(`${this.baseUrl}${path}`), "*/*", undefined, { headersOnly: true });
 
     if (!response.ok) {
+      await discardBody(response);
       throw new Error(`Attachment download failed (${response.status} ${response.statusText}) for ${label}`);
     }
 
     const length = Number(response.headers.get("content-length"));
     if (Number.isFinite(length) && length > MAX_DOWNLOAD_BYTES) {
-      await response.body?.cancel();
+      await discardBody(response);
       throw new Error(`Attachment ${label} is ${length} bytes, above the ${MAX_DOWNLOAD_BYTES}-byte limit`);
     }
 

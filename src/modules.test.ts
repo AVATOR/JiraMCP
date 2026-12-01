@@ -273,3 +273,59 @@ test("JSON calls keep the request timeout over headers and body", async () => {
 
   await assert.rejects(http.get("/slow"), (error: Error) => error.name === "TimeoutError");
 });
+
+/**
+ * A fetch answering with an unread body that records whether it was cancelled.
+ *
+ * @param init Status and headers of the answer.
+ * @returns The fetch and the cancel flag.
+ */
+function unreadBodyFetch(init: ResponseInit) {
+  const state = { cancelled: false };
+  const fetchImpl = (() => {
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(8));
+      },
+      cancel() {
+        state.cancelled = true;
+      }
+    });
+    return Promise.resolve(new Response(body, init));
+  }) as unknown as typeof fetch;
+
+  return { fetchImpl, state };
+}
+
+test("a failed download cancels the unread body before throwing", async () => {
+  const { fetchImpl, state } = unreadBodyFetch({ status: 403, statusText: "Forbidden" });
+
+  const result = await download(fetchImpl, {});
+
+  assert.match(result.error?.message ?? "", /Attachment download failed \(403 Forbidden\) for file\.bin/);
+  assert.equal(state.cancelled, true);
+});
+
+test("an oversized download is refused by its announced length with the body cancelled", async () => {
+  const { fetchImpl, state } = unreadBodyFetch({ headers: { "content-length": String(200 * 1024 * 1024) } });
+
+  const result = await download(fetchImpl, {});
+
+  assert.match(result.error?.message ?? "", /above the 104857600-byte limit/);
+  assert.equal(state.cancelled, true);
+});
+
+test("a retried response has its body cancelled before the wait", async () => {
+  const { fetchImpl, state } = unreadBodyFetch({ status: 503, headers: { "retry-after": "0" } });
+  let calls = 0;
+  const counted = ((...args: Parameters<typeof fetch>) => {
+    calls++;
+    return calls === 1
+      ? fetchImpl(...args)
+      : Promise.resolve(new Response("{}", { headers: { "content-type": "application/json" } }));
+  }) as typeof fetch;
+  const http = new AtlassianHttp(DOWNLOAD_CONFIG, counted);
+
+  assert.deepEqual(await http.get("/retry"), {});
+  assert.equal(state.cancelled, true);
+});
