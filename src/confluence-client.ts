@@ -50,7 +50,9 @@ export class ConfluenceClient {
   constructor(
     private readonly http: AtlassianHttp,
     private readonly cache: ReferenceCache,
-    allowedSpaces?: string[]
+    allowedSpaces?: string[],
+    // Short-lived cache for page reads; without it every read goes to Confluence.
+    private readonly issueCache?: ReferenceCache
   ) {
     this.allowedSpaces = allowedSpaces?.length ? allowedSpaces : undefined;
     this.spaceAllowlist = this.allowedSpaces
@@ -115,23 +117,36 @@ export class ConfluenceClient {
     }
   }
 
+  /**
+   * Reads through the short-lived page cache when there is one.
+   *
+   * @param key Cache key.
+   * @param load Loader called on a miss.
+   * @returns The cached or freshly loaded value.
+   */
+  private cached<T>(key: string, load: () => Promise<T>): Promise<T> {
+    return this.issueCache ? this.issueCache.get(key, load) : load();
+  }
+
   get baseUrl(): string {
     return `${this.http.baseUrl}/wiki`;
   }
 
   /**
-   * Fetches a Confluence page with its body in storage format.
+   * Fetches a Confluence page with its body in storage format; repeated reads within the issue cache TTL
+   * are served from memory.
    *
    * @param pageId Page id.
    * @returns Raw page with a storage-format body.
    */
   async getPage(pageId: string): Promise<ConfluencePage> {
-    const page = await this.http.get<ConfluencePage>(pagePath(pageId), {
-      "body-format": "storage",
-      "include-labels": "true"
-    });
-    await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
-    this.rememberPageSpace(pageId, page);
+    const id = safePathId("page id", pageId);
+    // The space check below runs on every call, so a cached page is never served past the allowlist.
+    const page = await this.cached(`confluence-page:${id}`, () =>
+      this.http.get<ConfluencePage>(pagePath(id), { "body-format": "storage", "include-labels": "true" })
+    );
+    await this.guardSpaceId(page?.spaceId, `Page ${id}`);
+    this.rememberPageSpace(id, page);
     return page;
   }
 
@@ -479,11 +494,11 @@ export class ConfluenceClient {
    * @returns The page as it was in that version.
    */
   async getPageVersion(pageId: string, version: number): Promise<ConfluencePage> {
-    const page = await this.http.get<ConfluencePage>(pagePath(pageId), {
-      "body-format": "storage",
-      version: String(version)
-    });
-    await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
+    const id = safePathId("page id", pageId);
+    const page = await this.cached(`confluence-page:${id}:v${version}`, () =>
+      this.http.get<ConfluencePage>(pagePath(id), { "body-format": "storage", version: String(version) })
+    );
+    await this.guardSpaceId(page?.spaceId, `Page ${id}`);
     return page;
   }
 }

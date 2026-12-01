@@ -14,12 +14,17 @@ export type RecordedCall = { url: URL; init?: RequestInit };
  * Builds the clients on top of a fake fetch that serves canned responses by pathname.
  *
  * @param routes Responses by URL pathname; unknown paths answer 404.
- * @param options Allowlists and custom fields.
+ * @param options Allowlists, custom fields and the TTL of the short-lived read cache (default: no caching).
  * @returns The clients and every request the fake received.
  */
 export function makeClients(
   routes: Record<string, Route>,
-  options: { allowedProjects?: string[]; allowedSpaces?: string[]; customFields?: CustomFieldMapping[] } = {}
+  options: {
+    allowedProjects?: string[];
+    allowedSpaces?: string[];
+    customFields?: CustomFieldMapping[];
+    issueCacheTtlMs?: number;
+  } = {}
 ) {
   const calls: RecordedCall[] = [];
 
@@ -35,13 +40,16 @@ export function makeClients(
     fetchImpl
   );
   const reference = new ReferenceCache();
+  const issueCache = new ReferenceCache(options.issueCacheTtlMs ?? 0);
 
   return {
     calls,
-    jira: new JiraClient(http, reference, {
-      customFields: options.customFields ?? [],
-      allowedProjects: options.allowedProjects
-    }),
-    confluence: new ConfluenceClient(http, reference, options.allowedSpaces)
+    jira: new JiraClient(
+      http,
+      reference,
+      { customFields: options.customFields ?? [], allowedProjects: options.allowedProjects },
+      issueCache
+    ),
+    confluence: new ConfluenceClient(http, reference, options.allowedSpaces, issueCache)
   };
 }
