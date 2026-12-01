@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { writeFile, mkdir, access } from "node:fs/promises";
+import { writeFile, mkdir, access, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,26 @@ async function exists(file: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * The version of this package, so generated configs run exactly the release that wrote them: an
+ * unpinned `npx -y` would start whatever is newest on the registry at every client launch, with
+ * the API token in its environment.
+ *
+ * @returns The package name with its version ("jira-readonly-mcp@0.3.0"); the bare name when package.json cannot be read.
+ */
+async function pinnedPackage(): Promise<string> {
+  try {
+    const file = path.resolve(fileURLToPath(import.meta.url), "..", "..", "..", "package.json");
+    const { version } = JSON.parse(await readFile(file, "utf8")) as { version?: unknown };
+
+    return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version)
+      ? `${PACKAGE_NAME}@${version}`
+      : PACKAGE_NAME;
+  } catch {
+    return PACKAGE_NAME;
   }
 }
 
@@ -274,11 +294,12 @@ async function buildEntry(
   }
 
   const localEntry = printOnly ? undefined : await findLocalCheckout();
-  let entry: ServerEntry = { type: "stdio", command: "npx", args: ["-y", PACKAGE_NAME], env };
+  const npxPackage = await pinnedPackage();
+  let entry: ServerEntry = { type: "stdio", command: "npx", args: ["-y", npxPackage], env };
 
   if (localEntry) {
     const launcher = await select("How should the server be launched?", [
-      { value: `npx ${PACKAGE_NAME}`, hint: "always runs the published package, survives moving this folder" },
+      { value: `npx ${npxPackage}`, hint: "runs this published release, survives moving this folder" },
       { value: `this checkout (${localEntry})`, hint: "runs your local build, needs npm run build after changes" }
     ]);
 

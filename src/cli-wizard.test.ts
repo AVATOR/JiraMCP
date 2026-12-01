@@ -11,6 +11,9 @@ import { fileURLToPath } from "node:url";
 import { installFakeSecurity } from "./test-support.js";
 
 const ADD_SCRIPT = fileURLToPath(new URL("./cli/add.js", import.meta.url));
+const { version } = JSON.parse(await readFile(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8")) as {
+  version: string;
+};
 const GOOD_TOKEN = "good-token";
 const EMAIL = "me@example.com";
 
@@ -99,7 +102,7 @@ test("the wizard writes the entry, keeps the rest of the file and ignores the fi
 
       const entry = config.mcpServers.jira_pmg;
       assert.equal(entry.command, "npx");
-      assert.deepEqual(entry.args, ["-y", "jira-readonly-mcp"]);
+      assert.deepEqual(entry.args, ["-y", `jira-readonly-mcp@${version}`]);
       assert.equal(entry.env.JIRA_BASE_URL, baseUrl);
       assert.equal(entry.env.JIRA_EMAIL, EMAIL);
       assert.equal(entry.env.JIRA_API_TOKEN, GOOD_TOKEN);
