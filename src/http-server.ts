@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Metrics } from "./metrics.js";
+import { errorMessage } from "./errors.js";
 
 const MCP_PATH = "/mcp";
 const HEALTH_PATH = "/healthz";
@@ -316,7 +317,7 @@ function respondToFailure(res: ServerResponse, error: unknown): void {
   }
 
   const status = (error as { status?: number }).status ?? 500;
-  sendError(res, status, status === 500 ? "Internal server error" : (error as Error).message);
+  sendError(res, status, status === 500 ? "Internal server error" : errorMessage(error));
 }
 
 /**

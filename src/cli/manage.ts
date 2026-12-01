@@ -6,6 +6,7 @@ import { baseUrlProblem, basicAuthHeader } from "../auth.js";
 import { deleteKeychainToken, keychainServiceProblem, readKeychainToken } from "../keychain.js";
 import { getIn, readJson, targets, type ConfigTarget } from "./config-files.js";
 import { confirm, log, select } from "./prompt.js";
+import { errorMessage } from "../errors.js";
 
 export type FoundEntry = {
   target: ConfigTarget;
@@ -41,7 +42,7 @@ export async function findEntries(
     try {
       servers = getIn(await readJson(target.file), target.pathInFile);
     } catch (error) {
-      onError((error as Error).message);
+      onError(errorMessage(error));
       continue;
     }
 
@@ -117,7 +118,7 @@ export async function checkToken(
 
     return { state: "unreachable", detail: `unexpected answer ${response.status} ${response.statusText}` };
   } catch (error) {
-    return { state: "unreachable", detail: (error as Error).message };
+    return { state: "unreachable", detail: errorMessage(error) };
   }
 }
 

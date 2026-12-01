@@ -2,6 +2,7 @@
 // It goes through the system `security` tool (never a shell), so there is no native dependency.
 
 import { spawn } from "node:child_process";
+import { errorMessage } from "./errors.js";
 
 /**
  * Runs `security` with the arguments and optional stdin, resolving with stdout.
@@ -105,7 +106,7 @@ export async function readKeychainToken(
     output = await run(["find-generic-password", "-s", service, "-a", account, "-w"]);
   } catch (error) {
     throw new Error(
-      `Cannot read the API token from the macOS Keychain (service "${service}", account "${account}"): ${(error as Error).message}. Store it with \`jira-mcp-add --keychain\`.`,
+      `Cannot read the API token from the macOS Keychain (service "${service}", account "${account}"): ${errorMessage(error)}. Store it with \`jira-mcp-add --keychain\`.`,
       { cause: error }
     );
   }
@@ -144,7 +145,7 @@ export async function storeKeychainToken(
   try {
     await run(["-i"], command);
   } catch (error) {
-    throw new Error(`Cannot store the token in the macOS Keychain: ${(error as Error).message}`, { cause: error });
+    throw new Error(`Cannot store the token in the macOS Keychain: ${errorMessage(error)}`, { cause: error });
   }
 
   // The exit status of `security -i` does not reflect a failed command, so read the item back.
@@ -170,7 +171,7 @@ export async function deleteKeychainToken(
     await run(["delete-generic-password", "-s", service, "-a", account]);
     return true;
   } catch (error) {
-    if (/could not be found/i.test((error as Error).message)) {
+    if (/could not be found/i.test(errorMessage(error))) {
       return false;
     }
 

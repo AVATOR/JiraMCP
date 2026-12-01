@@ -14,6 +14,7 @@ import { changelogData, commentsData, issueData, remoteLinksData } from "../stru
 import { storageToMarkdown } from "../storage.js";
 import { capStructured, toMarkdownResult } from "../results.js";
 import { issueKeyParam, READ_ONLY_ANNOTATIONS } from "./shared.js";
+import { errorMessage } from "../errors.js";
 
 const SECTIONS = ["comments", "history", "links", "pages"] as const;
 const PAGE_EXCERPT_CHARS = 700;
@@ -77,7 +78,7 @@ async function settle<T>(name: string, load: () => Promise<T>): Promise<Settled<
   try {
     return { value: await load() };
   } catch (error) {
-    return { note: `${name} unavailable: ${(error as Error).message}` };
+    return { note: `${name} unavailable: ${errorMessage(error)}` };
   }
 }
 

@@ -8,6 +8,7 @@ import { keychainServiceFor, storeKeychainToken } from "../keychain.js";
 import { ensureGitIgnored, getIn, readJson, targets } from "./config-files.js";
 import { runList, runRemove } from "./manage.js";
 import { ask, confirm, log, select, styles } from "./prompt.js";
+import { errorMessage } from "../errors.js";
 
 const PACKAGE_NAME = "jira-readonly-mcp";
 const MIN_NODE_MAJOR = 20;
@@ -156,7 +157,7 @@ async function pickCustomFields(baseUrl: string, email: string, apiToken: string
   try {
     fields = await jiraGet<Field[]>(baseUrl, email, apiToken, "/rest/api/3/field");
   } catch (error) {
-    log.warn(`Could not read the field list (${(error as Error).message}).`);
+    log.warn(`Could not read the field list (${errorMessage(error)}).`);
     return "";
   }
 
@@ -230,7 +231,7 @@ async function buildEntry(
       authenticated = true;
       break;
     } catch (error) {
-      log.error(`Jira rejected the credentials: ${(error as Error).message}`);
+      log.error(`Jira rejected the credentials: ${errorMessage(error)}`);
 
       if (!(await confirm("Try again?", true))) {
         if (!(await confirm("Save the configuration anyway?", false))) {
@@ -249,7 +250,7 @@ async function buildEntry(
       await jiraGet(baseUrl, email, apiToken, "/wiki/rest/api/space?limit=1");
       log.success("Confluence is reachable with this token.");
     } catch (error) {
-      log.note(`Confluence check failed (${(error as Error).message}) — the Confluence tools may return errors.`);
+      log.note(`Confluence check failed (${errorMessage(error)}) — the Confluence tools may return errors.`);
     }
   }
 
@@ -419,6 +420,6 @@ async function main() {
 
 main().catch((error) => {
   log.blank();
-  log.error((error as Error).message);
+  log.error(errorMessage(error));
   process.exit(1);
 });

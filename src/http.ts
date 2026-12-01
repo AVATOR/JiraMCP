@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { baseUrlProblem, basicAuthHeader } from "./auth.js";
 import type { JsonValue } from "./types.js";
+import { errorMessage } from "./errors.js";
 
 // How long a request may wait for the response headers. JSON calls also read their body within
 // this budget; downloads stream their body afterwards under the idle timeout below.
@@ -188,7 +189,7 @@ export class AtlassianHttp {
         limit?.stop();
       } catch (error) {
         limit?.stop();
-        this.log(method, url, `failed: ${error instanceof Error ? error.message : String(error)}`, started, attempt);
+        this.log(method, url, `failed: ${errorMessage(error)}`, started, attempt);
         this.observe?.({ outcome: "error", retry: attempt > 0, durationMs: Date.now() - started });
         throw error;
       }
@@ -275,7 +276,9 @@ export class AtlassianHttp {
     const text = await response.text();
 
     if (!response.ok) {
-      throw new Error(`Jira request failed (${response.status} ${response.statusText}) for ${path}: ${trimBody(text)}`);
+      throw new Error(
+        `${path.startsWith("/wiki/") ? "Confluence" : "Jira"} request failed (${response.status} ${response.statusText}) for ${path}: ${trimBody(text)}`
+      );
     }
 
     try {

@@ -15,6 +15,7 @@ import {
   projectRoot,
   type JiraClientConfig
 } from "./server.js";
+import { errorMessage } from "./errors.js";
 
 // Each project can carry its own .env in the directory the server is started from; only
 // when there is none, the .env next to the MCP code (dist/ or src/ -> ..) is used. The
@@ -140,6 +141,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
+  console.error(errorMessage(error));
   process.exit(1);
 });
