@@ -663,6 +663,27 @@ test("jira_get_changelog reads only the tail of a long history, newest first", a
   assert.equal(calls.length, 3);
 });
 
+test("jira_get_changelog without a total in the answer walks the whole history instead of showing the oldest", async () => {
+  const entries = Array.from({ length: 130 }, (_, i) => ({
+    id: String(i),
+    created: "2026-09-01T10:00:00.000+0000",
+    items: [{ field: "status", fromString: `s${i}`, toString: `s${i + 1}` }]
+  }));
+  const { client } = await connect({
+    "/rest/api/3/issue/ABC-1/changelog": (url) => {
+      const start = Number(url.searchParams.get("startAt"));
+      const page = entries.slice(start, start + 100);
+      return json({ isLast: start + 100 >= entries.length, values: page });
+    }
+  });
+
+  const { text } = await call(client, "jira_get_changelog", { issueKey: "ABC-1", limit: 2 });
+
+  assert.match(text, /showing 2 of 130 changes/);
+  assert.match(text, /s129 → s130/);
+  assert.doesNotMatch(text, /s99 → s100/);
+});
+
 test("jira_get_worklogs sums the logged time", async () => {
   const { client } = await connect({
     "/rest/api/3/issue/ABC-1/worklog": () =>

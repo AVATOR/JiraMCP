@@ -583,6 +583,12 @@ export class JiraClient {
       const head = asList<JiraChangelogEntry>(first.values);
       const total = Math.max(first.total ?? head.length, head.length);
 
+      // Without a total there is no way to find the tail, so read the whole history, as before.
+      if (first.total === undefined && first.isLast !== true && head.length) {
+        const all = await this.listAll<JiraChangelogEntry>(path, "values");
+        return { entries: all.slice(-count), total: all.length };
+      }
+
       if (head.length >= total || !head.length) {
         return { entries: head.slice(-count), total };
       }
