@@ -4,6 +4,9 @@
 
 ### Added
 
+- Optional macOS Keychain storage for the API token: `JIRA_API_TOKEN_KEYCHAIN` names the Keychain item (account
+  `JIRA_EMAIL`) read when `JIRA_API_TOKEN` is not set. `jira-mcp-add --keychain` stores the token there (the wizard
+  also offers it in a macOS terminal), and `--list` and `--remove` understand such entries.
 - HTTP transport: `GET /health` (status, version, uptime) and `GET /metrics` (Prometheus counters for requests,
   rate limiting, Atlassian calls and retries).
 - `confluence_get_space_tree` (page hierarchy of a space in one call) and `confluence_get_page_diff` (line diff
@@ -16,6 +19,15 @@
 - `jira_get_issue_links`: follows issue links, parent/epic and subtasks up to 3 levels and returns the issues with
   the relations between them in one call.
 - `jira-mcp-add --stdin` reads the answers from piped input, for scripted setup.
+
+### Security
+
+- `npm audit fix` for transitive dependencies (cross-spawn, body-parser, hono, fast-uri).
+- `.mcp.json`, `.cursor/mcp.json` and `.vscode/mcp.json` are in `.gitignore`: the wizard writes the API token there.
+
+### Fixed
+
+- The `jira-mcp-add --list` test no longer reads the developer's real `~/.claude.json`.
 
 ## 0.3.0
 

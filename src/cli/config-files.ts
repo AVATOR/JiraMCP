@@ -20,9 +20,10 @@ export type ConfigTarget = {
  * Client config files the entry can be written to, relative to the working directory.
  *
  * @param cwd Project directory that holds the project-level config files.
+ * @param home Home directory that holds the global config; tests pass a temporary one.
  * @returns Config files the entry can be written to.
  */
-export function targets(cwd: string): ConfigTarget[] {
+export function targets(cwd: string, home: string = os.homedir()): ConfigTarget[] {
   return [
     {
       id: "claude-project",
@@ -52,7 +53,7 @@ export function targets(cwd: string): ConfigTarget[] {
       id: "claude-global",
       label: "Claude Code — global (all projects)",
       hint: "~/.claude.json",
-      file: path.join(os.homedir(), ".claude.json"),
+      file: path.join(home, ".claude.json"),
       pathInFile: ["mcpServers"],
       gitIgnorable: false
     }

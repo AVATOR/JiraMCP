@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { baseUrlProblem, basicAuthHeader } from "../auth.js";
+import { keychainServiceFor, storeKeychainToken } from "../keychain.js";
 import { ensureGitIgnored, getIn, readJson, targets } from "./config-files.js";
 import { runList, runRemove } from "./manage.js";
 import { ask, confirm, log, select, styles } from "./prompt.js";
@@ -172,9 +173,13 @@ async function pickCustomFields(baseUrl: string, email: string, apiToken: string
  * Collects the Jira connection details and builds the MCP server entry.
  *
  * @param printOnly Skip the local checkout lookup so the entry always uses npx.
+ * @param keychainFlag Store the token in the macOS Keychain without asking (--keychain).
  * @returns The server entry and a suggested server name.
  */
-async function buildEntry(printOnly: boolean): Promise<{ entry: ServerEntry; suggestedName: string }> {
+async function buildEntry(
+  printOnly: boolean,
+  keychainFlag: boolean
+): Promise<{ entry: ServerEntry; suggestedName: string }> {
   const baseUrl = normalizeBaseUrl(
     await ask("Jira base URL", {
       defaultValue: process.env.JIRA_BASE_URL?.trim() || "",
@@ -238,11 +243,23 @@ async function buildEntry(printOnly: boolean): Promise<{ entry: ServerEntry; sug
     await mkdir(attachmentDir, { recursive: true });
   }
 
-  const env: Record<string, string> = {
-    JIRA_BASE_URL: baseUrl,
-    JIRA_EMAIL: email,
-    JIRA_API_TOKEN: apiToken
-  };
+  // Optional: keep the token out of the config file. Offered only to a person at a macOS terminal;
+  // --keychain asks for it explicitly (and scripted runs never get the extra question).
+  const useKeychain =
+    keychainFlag ||
+    (process.platform === "darwin" &&
+      process.stdin.isTTY === true &&
+      (await confirm("Store the token in the macOS Keychain instead of the config file?", false)));
+  const env: Record<string, string> = { JIRA_BASE_URL: baseUrl, JIRA_EMAIL: email };
+
+  if (useKeychain) {
+    const service = keychainServiceFor(baseUrl);
+    await storeKeychainToken(service, email, apiToken);
+    log.success(`Token stored in the macOS Keychain (service "${service}", account "${email}")`);
+    env.JIRA_API_TOKEN_KEYCHAIN = service;
+  } else {
+    env.JIRA_API_TOKEN = apiToken;
+  }
 
   if (defaultProject) {
     env.JIRA_DEFAULT_PROJECT = defaultProject;
@@ -284,10 +301,11 @@ async function buildEntry(printOnly: boolean): Promise<{ entry: ServerEntry; sug
  *
  * @param cwd Project directory the config is written relative to.
  * @param printOnly Print the JSON instead of writing a config file.
+ * @param keychain Store the token in the macOS Keychain without asking.
  * @returns True when the user wants to add another instance.
  */
-async function addOne(cwd: string, printOnly: boolean): Promise<boolean> {
-  const { entry, suggestedName } = await buildEntry(printOnly);
+async function addOne(cwd: string, printOnly: boolean, keychain: boolean): Promise<boolean> {
+  const { entry, suggestedName } = await buildEntry(printOnly, keychain);
 
   const serverName = await ask("MCP server name (how the tools get prefixed)", {
     defaultValue: suggestedName,
@@ -322,7 +340,7 @@ async function addOne(cwd: string, printOnly: boolean): Promise<boolean> {
   await writeFile(target.file, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   log.success(`Wrote ${serverName} to ${target.file}`);
 
-  if (target.gitIgnorable) {
+  if (target.gitIgnorable && entry.env.JIRA_API_TOKEN) {
     log.warn("That file now holds your API token in plain text.");
 
     if (await confirm("Add it to .gitignore?", true)) {
@@ -343,7 +361,7 @@ async function addOne(cwd: string, printOnly: boolean): Promise<boolean> {
   return await confirm("Add another Jira instance?", false);
 }
 
-/** Entry point of the setup wizard (--print only outputs the JSON; --list and --remove manage entries). */
+/** Entry point of the setup wizard (--print only outputs the JSON, --keychain keeps the token in the macOS Keychain; --list and --remove manage entries). */
 async function main() {
   const major = Number(process.versions.node.split(".")[0]);
 
@@ -355,6 +373,7 @@ async function main() {
   const argv = process.argv.slice(2);
   const args = new Set(argv);
   const printOnly = args.has("--print");
+  const keychain = args.has("--keychain");
 
   if (args.has("--list")) {
     log.title("jira-mcp-add --list");
@@ -372,7 +391,7 @@ async function main() {
   log.note(`Project: ${cwd}`);
   log.blank();
 
-  while (await addOne(cwd, printOnly)) {
+  while (await addOne(cwd, printOnly, keychain)) {
     log.blank();
   }
 }
