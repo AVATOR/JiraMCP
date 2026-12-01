@@ -70,10 +70,8 @@ export function registerConfluenceTools(server: McpServer, client: ConfluenceCli
     },
     async ({ pageId, spaceKey, raw }) => {
       const id = await client.resolvePageId(pageId, spaceKey);
-      const page = await client.getPage(id);
-
-      // The path is a nicety: a failure here must not hide the page itself.
-      const ancestors = await client.getAncestors(id).catch(() => []);
+      // The path is a nicety: a failure there must not hide the page itself.
+      const [page, ancestors] = await Promise.all([client.getPage(id), client.getAncestors(id).catch(() => [])]);
       return respond(raw, page, (value) => formatConfluencePage(value, client.baseUrl, ancestors), {
         structured: pageData(page, client.baseUrl, ancestors)
       });

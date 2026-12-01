@@ -70,8 +70,8 @@ export function registerLinkTools(server: McpServer, jira: JiraClient, confluenc
     },
     async ({ pageId, spaceKey, raw }) => {
       const id = await confluence.resolvePageId(pageId, spaceKey);
-      const page = await confluence.getPage(id);
-      const projectKeys = new Set((await jira.getProjects()).map((project) => project.key ?? ""));
+      const [page, projects] = await Promise.all([confluence.getPage(id), jira.getProjects()]);
+      const projectKeys = new Set(projects.map((project) => project.key ?? ""));
       const keys = issueKeysIn(page.body?.storage?.value ?? "", projectKeys);
       const shown = keys.slice(0, MAX_PAGE_ISSUES);
       let issues: { key: string; summary?: string; status?: string }[] = [];

@@ -141,10 +141,13 @@ export function registerJiraTools(server: McpServer, client: JiraClient) {
       }
     },
     async ({ jql, maxResults, nextPageToken, fields, includeTotal, raw }) => {
-      const result = await client.searchIssues({ jql, maxResults, nextPageToken, fields });
+      const [result, total] = await Promise.all([
+        client.searchIssues({ jql, maxResults, nextPageToken, fields }),
+        includeTotal ? client.countIssues(jql) : undefined
+      ]);
 
       if (includeTotal) {
-        result.approximateTotal = await client.countIssues(jql);
+        result.approximateTotal = total;
       }
 
       return respond(raw, result, (value) => formatSearch(value, fields, client.customFields), {
