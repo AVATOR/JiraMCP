@@ -378,6 +378,51 @@ test("structured results carry the untrusted mark when they hold third-party tex
   assert.equal(fields.result.structuredContent.untrusted, undefined);
 });
 
+test("with an allowlist the attachment's metadata comes from the issue's listing, in one request", async () => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const { client, calls } = await connect(
+    {
+      "/rest/api/3/issue/ABC-1": () =>
+        json({
+          key: "ABC-1",
+          fields: { attachment: [{ id: "10", filename: "my shot.png", mimeType: "image/png", size: png.length }] }
+        }),
+      "/rest/api/3/attachment/content/10": () =>
+        new Response(png, { headers: { "content-type": "image/png", "content-length": String(png.length) } })
+    },
+    { allowedProjects: ["ABC"] }
+  );
+
+  const { result, text } = await call(client, "jira_download_attachment", {
+    attachmentId: "10",
+    issueKey: "ABC-1",
+    inline: false
+  });
+
+  assert.notEqual(result.isError, true);
+  assert.match(text, /Saved my shot.png \(image\/png, 4 bytes\)/);
+  assert.deepEqual(
+    calls.map((entry) => entry.url.pathname),
+    ["/rest/api/3/issue/ABC-1", "/rest/api/3/attachment/content/10"]
+  );
+});
+
+test("with an allowlist an oversized attachment is refused from the listing alone", async () => {
+  const { client, calls } = await connect(
+    {
+      "/rest/api/3/issue/ABC-1": () =>
+        json({ key: "ABC-1", fields: { attachment: [{ id: "10", filename: "big.bin", size: 200 * 1024 * 1024 }] } })
+    },
+    { allowedProjects: ["ABC"] }
+  );
+
+  const { result, text } = await call(client, "jira_download_attachment", { attachmentId: "10", issueKey: "ABC-1" });
+
+  assert.equal(result.isError, true);
+  assert.match(text, /above the .*-byte limit/);
+  assert.equal(calls.length, 1);
+});
+
 test("jira_download_attachment refuses oversized files before downloading", async () => {
   const { client, calls } = await connect(attachmentRoutes({ size: 200 * 1024 * 1024 }));
 

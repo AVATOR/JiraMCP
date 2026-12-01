@@ -198,19 +198,23 @@ export function registerAttachmentTools(
     },
     async ({ attachmentId: rawId, issueKey, outputPath, inline }) => {
       const attachmentId = safePathId("attachmentId", rawId);
+      let meta: { filename?: string; mimeType?: string; size?: number | string } | undefined;
       if (jira.allowedProjects) {
         if (!issueKey) {
           throw new Error("issueKey is required because the server restricts projects (JIRA_ALLOWED_PROJECTS)");
         }
 
-        // Listing also applies the project check to the issue.
+        // Listing also applies the project check to the issue, and its entry already carries the
+        // filename, mime type and size, so no separate metadata request is needed.
         const attachments = await jira.getAttachments(issueKey);
-        if (!attachments.some((attachment) => String(attachment.id) === attachmentId)) {
+        meta = attachments.find((attachment) => String(attachment.id) === attachmentId);
+        if (!meta) {
           throw new Error(`Attachment ${attachmentId} does not belong to ${issueKey}`);
         }
+      } else {
+        meta = await jira.getAttachmentMeta(attachmentId);
       }
 
-      const meta = await jira.getAttachmentMeta(attachmentId);
       if (Number(meta?.size) > MAX_DOWNLOAD_BYTES) {
         throw new Error(`Attachment ${attachmentId} is ${meta.size} bytes, above the ${MAX_DOWNLOAD_BYTES}-byte limit`);
       }
