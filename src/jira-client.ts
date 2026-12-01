@@ -83,6 +83,14 @@ const MAX_VERIFIED_ATTACHMENTS = 1000;
 // Issues per `key in (...)` search of the graph walk.
 const GRAPH_BATCH_SIZE = 50;
 
+/**
+ * Jira treats issue keys case-insensitively, so `abc-1` and `ABC-1` must share cache entries.
+ *
+ * @param issueKey Validated issue key.
+ * @returns The key to use inside cache keys.
+ */
+const issueCacheKey = (issueKey: string) => issueKey.toUpperCase();
+
 const issuePath = (issueKey: string) => `/rest/api/3/issue/${safePathId("issue key", issueKey)}`;
 
 /**
@@ -192,7 +200,7 @@ export class JiraClient {
         query.expand = "renderedFields";
       }
 
-      const issue = await this.cached(`issue:${key}:${withRendered}`, () =>
+      const issue = await this.cached(`issue:${issueCacheKey(key)}:${withRendered}`, () =>
         this.http.get<JiraIssue>(issuePath(key), query)
       );
       // The key Jira answers with is the current one, which differs for an issue that was moved.
@@ -319,7 +327,7 @@ export class JiraClient {
    */
   async getComments(issueKey: string): Promise<JiraCommentPage> {
     return this.guarded(issueKey, (key) =>
-      this.cached(`comments:${key}`, () =>
+      this.cached(`comments:${issueCacheKey(key)}`, () =>
         this.http.get<JiraCommentPage>(`${issuePath(key)}/comment`, { orderBy: "created" })
       )
     );
@@ -335,7 +343,9 @@ export class JiraClient {
   async getComment(issueKey: string, commentId: string): Promise<JiraComment> {
     return this.guarded(issueKey, (key) => {
       const id = safePathId("comment id", commentId);
-      return this.cached(`comment:${key}:${id}`, () => this.http.get<JiraComment>(`${issuePath(key)}/comment/${id}`));
+      return this.cached(`comment:${issueCacheKey(key)}:${id}`, () =>
+        this.http.get<JiraComment>(`${issuePath(key)}/comment/${id}`)
+      );
     });
   }
 
@@ -351,7 +361,7 @@ export class JiraClient {
     params: { limit: number; order: "asc" | "desc"; since?: Date }
   ): Promise<{ comments: JiraComment[]; total: number }> {
     return this.guarded(issueKey, (key) => {
-      const cacheKey = `find-comments:${key}:${params.limit}:${params.order}:${params.since?.toISOString() ?? ""}`;
+      const cacheKey = `find-comments:${issueCacheKey(key)}:${params.limit}:${params.order}:${params.since?.toISOString() ?? ""}`;
       return this.cached(cacheKey, () => this.loadComments(key, params));
     });
   }
@@ -700,7 +710,7 @@ export class JiraClient {
    */
   private async getLeanIssue(issueKey: string): Promise<JiraIssue> {
     return this.guarded(issueKey, async (key) => {
-      const issue = await this.cached(`issue-lean:${key}`, () =>
+      const issue = await this.cached(`issue-lean:${issueCacheKey(key)}`, () =>
         this.http.get<JiraIssue>(issuePath(key), { fields: GRAPH_ISSUE_FIELDS })
       );
       // The key Jira answers with is the current one, which differs for an issue that was moved.

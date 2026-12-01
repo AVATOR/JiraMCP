@@ -1,5 +1,5 @@
 import { Allowlist } from "./access.js";
-import type { ReferenceCache } from "./cache.js";
+import { ReferenceCache } from "./cache.js";
 import { safePathId } from "./ids.js";
 import { MAX_LIST_PAGES, type AtlassianHttp } from "./http.js";
 import { asList } from "./lists.js";
@@ -31,6 +31,12 @@ function pageQuery(limit: number, cursor?: string): Record<string, string> {
 }
 
 /**
+ * How long the space of a page is remembered for the allowlist check. Short on purpose: a page that was
+ * moved into a space the server must not read has to stop being readable quickly.
+ */
+export const PAGE_SPACE_CACHE_TTL_MS = 60_000;
+
+/**
  * Builds the path of a page. Ids that reach a Confluence path go through safePathId, so `..` or a slash
  * cannot turn into another endpoint. Space keys are not ids and never come through here.
  *
@@ -46,6 +52,8 @@ export class ConfluenceClient {
   // Space keys the server may read; undefined means no limit.
   readonly allowedSpaces?: string[];
   private readonly spaceAllowlist?: Allowlist;
+  // Space of each page that was checked against the allowlist.
+  private readonly pageSpaces = new ReferenceCache(PAGE_SPACE_CACHE_TTL_MS);
 
   constructor(
     private readonly http: AtlassianHttp,
@@ -88,7 +96,7 @@ export class ConfluenceClient {
   }
 
   /**
-   * Refuses a page outside the allowed spaces, looking its space up first (cached).
+   * Refuses a page outside the allowed spaces, looking its space up first (cached for PAGE_SPACE_CACHE_TTL_MS).
    *
    * @param pageId Page id.
    */
@@ -98,7 +106,7 @@ export class ConfluenceClient {
     }
 
     const id = safePathId("page id", pageId);
-    const page = await this.cache.get(`page-space:${id}`, () => this.http.get<ConfluencePage>(pagePath(id)));
+    const page = await this.pageSpaces.get(`page-space:${id}`, () => this.http.get<ConfluencePage>(pagePath(id)));
     await this.guardSpaceId(page?.spaceId, `Page ${id}`);
   }
 
@@ -111,7 +119,7 @@ export class ConfluenceClient {
    */
   private rememberPageSpace(pageId: string, page: ConfluencePage): void {
     if (this.spaceAllowlist) {
-      void this.cache.get(`page-space:${safePathId("page id", pageId)}`, () =>
+      void this.pageSpaces.get(`page-space:${safePathId("page id", pageId)}`, () =>
         Promise.resolve({ spaceId: page.spaceId })
       );
     }
