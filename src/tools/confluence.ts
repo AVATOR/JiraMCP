@@ -10,7 +10,8 @@ import {
   formatConfluenceSpacePages,
   formatConfluenceSpaces,
   formatConfluenceTree,
-  buildPageTree
+  buildPageTree,
+  storageText
 } from "../compact/index.js";
 import type { ConfluenceClient } from "../confluence-client.js";
 import {
@@ -35,7 +36,6 @@ import {
 } from "../structured.js";
 import { diffLines, formatDiff } from "../diff.js";
 import { nextCursor } from "../query.js";
-import { storageToMarkdown } from "../storage.js";
 import { respond } from "../results.js";
 import { limitParam, matchesQuery, rawFlag, READ_ONLY_ANNOTATIONS } from "./shared.js";
 
@@ -283,7 +283,7 @@ export function registerConfluenceTools(server: McpServer, client: ConfluenceCli
         client.getPageVersion(id, from),
         to === latest.version?.number ? latest : client.getPageVersion(id, to)
       ]);
-      const lines = (page: typeof latest) => storageToMarkdown(page.body?.storage?.value ?? "").split("\n");
+      const lines = (page: typeof latest) => storageText(page.body?.storage).split("\n");
       const changes = diffLines(lines(older), lines(newer));
       const added = changes.filter((line) => line.op === "+").length;
       const removed = changes.filter((line) => line.op === "-").length;

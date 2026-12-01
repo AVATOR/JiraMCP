@@ -2,7 +2,61 @@
 // Shared by the Markdown formatters and the structured results, so neither depends on the other.
 
 import { adfToMarkdown, isAdf, type AdfOptions } from "../adf.js";
+import { storageToMarkdown } from "../storage.js";
 import type { JiraComment } from "../types.js";
+
+// A result is rendered twice, as Markdown and as structuredContent. The conversions are pure, so
+// their output is kept per source object (and dropped with it) instead of being computed again.
+const adfCache = new WeakMap<object, Map<string, string>>();
+const storageCache = new WeakMap<object, string>();
+
+/**
+ * Converts an ADF document to Markdown, once per document and set of options.
+ *
+ * @param value ADF document, or anything else adfToMarkdown tolerates.
+ * @param options ADF rendering options.
+ * @returns Markdown text.
+ */
+export function adfText(value: unknown, options: AdfOptions = {}): string {
+  if (typeof value !== "object" || value === null) {
+    return adfToMarkdown(value, options);
+  }
+
+  const key = JSON.stringify(options);
+  let variants = adfCache.get(value);
+  if (!variants) {
+    variants = new Map();
+    adfCache.set(value, variants);
+  }
+
+  let text = variants.get(key);
+  if (text === undefined) {
+    text = adfToMarkdown(value, options);
+    variants.set(key, text);
+  }
+
+  return text;
+}
+
+/**
+ * Converts a storage-format body (`body.storage` of a Confluence page or comment) to Markdown, once per body object.
+ *
+ * @param storage The `storage` object holding the XHTML value.
+ * @returns Markdown text; empty when there is no body.
+ */
+export function storageText(storage: { value?: string } | undefined): string {
+  if (typeof storage !== "object" || storage === null) {
+    return storageToMarkdown("");
+  }
+
+  let text = storageCache.get(storage);
+  if (text === undefined) {
+    text = storageToMarkdown(storage.value ?? "");
+    storageCache.set(storage, text);
+  }
+
+  return text;
+}
 
 /**
  * Primitives print as-is; anything else is serialized instead of becoming "[object Object]".
@@ -27,7 +81,7 @@ export function fieldValue(value: unknown, options: AdfOptions = {}): string {
   }
 
   if (isAdf(value)) {
-    return adfToMarkdown(value, options);
+    return adfText(value, options);
   }
 
   if (Array.isArray(value)) {
@@ -84,7 +138,7 @@ export function commentBody(
   view: { maxLength: number; full: boolean }
 ): { text: string; truncated: boolean } {
   const id = String(comment.id);
-  const body = adfToMarkdown(comment.body, { full: view.full, commentId: id });
+  const body = adfText(comment.body, { full: view.full, commentId: id });
   const truncated = !view.full && body.length > view.maxLength;
   return { text: view.full ? body : truncate(body, view.maxLength, id), truncated };
 }

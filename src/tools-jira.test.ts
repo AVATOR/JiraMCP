@@ -894,6 +894,26 @@ test("long Markdown results are cut by JIRA_MAX_RESPONSE_CHARS, raw JSON is not"
   }
 });
 
+test("structuredContent of an issue with a huge description is cut like the Markdown, but not in raw mode", async () => {
+  const description = {
+    type: "doc",
+    version: 1,
+    content: [{ type: "paragraph", content: [{ type: "text", text: "word ".repeat(40_000) }] }]
+  };
+  const { client } = await connect({
+    "/rest/api/3/issue/ABC-1": () => json({ key: "ABC-1", fields: { summary: "Big", description } })
+  });
+
+  const markdown = await call(client, "jira_get_issue", { issueKey: "ABC-1" });
+  const cut = markdown.result.structuredContent.description;
+  assert.match(markdown.text, /\[Truncated: showing/);
+  assert.ok(cut.length < 61_000, `description has ${cut.length} characters`);
+  assert.match(cut, /\[Truncated: showing \d+ of \d+ characters\.\]$/);
+
+  const raw = await call(client, "jira_get_issue", { issueKey: "ABC-1", raw: true });
+  assert.ok(raw.result.structuredContent.description.length > 190_000);
+});
+
 test("jira_get_issue_context gathers the issue, comments, history, links and linked page excerpts", async () => {
   const { client, calls } = await connect({
     "/rest/api/3/issue/ABC-1": () =>

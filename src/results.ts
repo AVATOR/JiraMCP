@@ -72,6 +72,24 @@ function maxResponseChars(): number {
 }
 
 /**
+ * Cuts text at a line boundary near max characters, without leaving a code fence open.
+ *
+ * @param text Text longer than max.
+ * @param max Character cap.
+ * @returns The kept start of the text.
+ */
+function cutAtLine(text: string, max: number): string {
+  const lineEnd = text.lastIndexOf("\n", max);
+  let kept = text.slice(0, lineEnd > max / 2 ? lineEnd : max);
+  // Do not leave a code fence open, it would swallow the notice.
+  if ((kept.match(/^```/gm) ?? []).length % 2 === 1) {
+    kept += "\n```";
+  }
+
+  return kept;
+}
+
+/**
  * Cuts oversized Markdown at a line boundary and says how to get the rest.
  *
  * @param text Markdown body.
@@ -83,18 +101,50 @@ export function truncateMarkdown(text: string, max: number): string {
     return text;
   }
 
-  const lineEnd = text.lastIndexOf("\n", max);
-  let kept = text.slice(0, lineEnd > max / 2 ? lineEnd : max);
-  // Do not leave a code fence open, it would swallow the notice.
-  if ((kept.match(/^```/gm) ?? []).length % 2 === 1) {
-    kept += "\n```";
-  }
-
+  const kept = cutAtLine(text, max);
   return (
     `${kept}\n\n[Truncated: showing ${kept.length} of ${text.length} characters. ` +
     "Narrow the request to get the rest: a smaller `limit`, `fields`, a more specific query, " +
     "paging with `nextPageToken`/`cursor`, or a tool for just the part you need (e.g. jira_get_comments).]"
   );
+}
+
+/**
+ * Applies the Markdown size cap to the text fields of a structured result, so structuredContent
+ * cannot carry what the Markdown was cut for (a page body, a description). Each string longer than
+ * the cap is shortened and ends with a marker; other values are returned as they are.
+ *
+ * @param value Structured result, built from plain objects, arrays and scalars.
+ * @param max Character cap per string; 0 or less disables the cut. Defaults to JIRA_MAX_RESPONSE_CHARS.
+ * @returns The value, with oversized strings cut.
+ */
+export function capStructured<T>(value: T, max: number = maxResponseChars()): T {
+  if (max <= 0) {
+    return value;
+  }
+
+  const cap = (entry: unknown): unknown => {
+    if (typeof entry === "string") {
+      if (entry.length <= max) {
+        return entry;
+      }
+
+      const kept = cutAtLine(entry, max);
+      return `${kept}\n\n[Truncated: showing ${kept.length} of ${entry.length} characters.]`;
+    }
+
+    if (Array.isArray(entry)) {
+      return entry.map(cap);
+    }
+
+    if (typeof entry === "object" && entry !== null) {
+      return Object.fromEntries(Object.entries(entry).map(([key, inner]) => [key, cap(inner)]));
+    }
+
+    return entry;
+  };
+
+  return cap(value) as T;
 }
 
 /**
@@ -137,6 +187,8 @@ export function respond<T>(
     : toMarkdownResult(render(data), { untrusted: options.untrusted ?? true });
   // The structured form is the compact data in both modes; `raw` only changes the text. It carries
   // the untrusted mark too, because clients that read it never see the note in the Markdown.
+  // Like the text, it is cut to the size cap, except in raw mode where the text is whole too.
   const untrusted = options.untrusted ?? true;
-  return { ...base, structuredContent: untrusted ? { ...options.structured, untrusted } : options.structured };
+  const structured = raw ? options.structured : capStructured(options.structured);
+  return { ...base, structuredContent: untrusted ? { ...structured, untrusted } : structured };
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   formatAttachments,
   formatComments,
+  formatConfluencePage,
   formatConfluenceSearch,
   formatConfluenceSpacePages,
   formatIssue,
@@ -106,4 +107,23 @@ test("Confluence search and space listings", () => {
   );
   assert.match(space, /^MS — 1 pages/);
   assert.match(space, /cursor: abc$/);
+});
+
+test("a page body is converted to Markdown once for the Markdown and the structured form", async () => {
+  const { pageData } = await import("./structured.js");
+  let reads = 0;
+  const storage = {
+    get value() {
+      reads += 1;
+      return "<p>Hello</p>";
+    }
+  };
+  const page = { id: "1", title: "T", body: { storage } };
+
+  const markdown = formatConfluencePage(page, "https://x/wiki");
+  const structured = pageData(page, "https://x/wiki");
+
+  assert.match(markdown, /Hello/);
+  assert.equal(structured.body, "Hello");
+  assert.equal(reads, 1);
 });

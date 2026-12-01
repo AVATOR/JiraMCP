@@ -1,6 +1,5 @@
 // Renders Confluence REST payloads as compact Markdown.
 
-import { storageToMarkdown } from "../storage.js";
 import type {
   ConfluenceAttachment,
   ConfluenceChildren,
@@ -13,6 +12,7 @@ import type {
 } from "../types.js";
 import { nextCursor } from "../query.js";
 import { countLine, fileSize, shortDate, table } from "./common.js";
+import { storageText } from "./content.js";
 
 /**
  * v2 spaces: [{ id, key, name, type, status }].
@@ -136,7 +136,7 @@ export function formatConfluencePage(
     }
   }
 
-  lines.push("", storageToMarkdown(page?.body?.storage?.value ?? "") || "_(empty)_");
+  lines.push("", storageText(page?.body?.storage) || "_(empty)_");
   return lines.join("\n");
 }
 
@@ -185,7 +185,7 @@ export function formatConfluenceComments(
     const status =
       comment.resolutionStatus && comment.resolutionStatus !== "open" ? ` · ${comment.resolutionStatus}` : "";
     const title = `### ${shortDate(comment.version?.createdAt)} — author ${comment.version?.authorId ?? "?"} · id ${comment.id}${status}`;
-    return `${title}\n${storageToMarkdown(comment.body?.storage?.value ?? "") || "_(empty)_"}`;
+    return `${title}\n${storageText(comment.body?.storage) || "_(empty)_"}`;
   });
   const lines = [header, ...blocks];
 

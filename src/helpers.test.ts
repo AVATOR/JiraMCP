@@ -53,3 +53,20 @@ test("truncateMarkdown cuts at a line, closes an open code fence and points at n
   assert.match(cut, /`limit`/);
   assert.ok(!cut.includes("line 49"));
 });
+
+test("capStructured shortens long strings anywhere in the value and leaves everything else alone", async () => {
+  const { capStructured } = await import("./results.js");
+  const long = "line\n".repeat(100);
+  const value = { n: 1, ok: true, none: undefined, short: "x", nested: [{ body: long }], list: ["y", long] };
+
+  const cut = capStructured(value, 50);
+  assert.equal(cut.n, 1);
+  assert.equal(cut.short, "x");
+  assert.equal(cut.none, undefined);
+  assert.match(cut.nested[0].body, /^(line\n)+\n\[Truncated: showing \d+ of 500 characters\.\]$/);
+  assert.ok(cut.nested[0].body.length < 120);
+  assert.equal(cut.list[0], "y");
+  assert.match(cut.list[1], /Truncated/);
+  assert.deepEqual(capStructured(value, 0), value);
+  assert.equal(value.nested[0].body, long);
+});

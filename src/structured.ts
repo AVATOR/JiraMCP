@@ -4,10 +4,9 @@
 
 import { z } from "zod";
 import { adfToMarkdown } from "./adf.js";
-import { commentBody, issueDescription, shortDate } from "./compact/index.js";
+import { commentBody, issueDescription, shortDate, storageText } from "./compact/index.js";
 import { asList } from "./lists.js";
 import { nextCursor } from "./query.js";
-import { storageToMarkdown } from "./storage.js";
 import type {
   ConfluenceAttachment,
   ConfluenceChildren,
@@ -693,7 +692,7 @@ export function pageData(
     url: page?._links?.webui ? `${wikiBaseUrl}${page._links.webui}` : undefined,
     path: ancestors.map((ancestor) => ({ id: ancestor.id, title: ancestor.title })),
     labels: (page?.labels?.results ?? []).map((label) => label.name).filter((name): name is string => !!name),
-    body: storageToMarkdown(page?.body?.storage?.value ?? "")
+    body: storageText(page?.body?.storage)
   };
 }
 
@@ -746,7 +745,7 @@ export function confluenceCommentsData(
       created: comment.version?.createdAt,
       authorId: comment.version?.authorId,
       resolution: comment.resolutionStatus,
-      body: storageToMarkdown(comment.body?.storage?.value ?? "")
+      body: storageText(comment.body?.storage)
     })),
     cursor: view.cursor ?? undefined
   };
