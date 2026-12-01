@@ -277,9 +277,13 @@ export type JiraSprint = {
 };
 
 // startAt-paginated listings; the items live under a different key per endpoint.
-export type JiraPage = {
-  values?: unknown[];
-  worklogs?: unknown[];
+/**
+ * One page of a startAt-paginated listing. `values` holds the items of most listings, `worklogs` those of
+ * the worklog listing.
+ */
+export type JiraPage<T = unknown> = {
+  values?: T[];
+  worklogs?: T[];
   isLast?: boolean;
   total?: number;
 };

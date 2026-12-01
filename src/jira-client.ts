@@ -2,6 +2,7 @@ import type { ReferenceCache } from "./cache.js";
 import { MAX_LIST_PAGES, type AtlassianHttp } from "./http.js";
 import { Allowlist, projectOfIssue, scopeJql } from "./access.js";
 import { safePathId } from "./ids.js";
+import { asList } from "./lists.js";
 import { jqlString } from "./query.js";
 import type {
   CustomFieldMapping,
@@ -65,14 +66,6 @@ const SEARCH_FIELDS = "summary,status,issuetype,priority,assignee,project,create
  * @returns Path of the issue resource.
  */
 const issuePath = (issueKey: string) => `/rest/api/3/issue/${safePathId("issue key", issueKey)}`;
-
-/**
- * Narrows an unchecked response to a list; Jira occasionally answers with an object or nothing.
- *
- * @param value Parsed response body.
- * @returns The value when it is an array, otherwise an empty list.
- */
-const asArray = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : []);
 
 /**
  * Jira REST client. Only issues GET requests, so it cannot modify anything.
@@ -218,7 +211,7 @@ export class JiraClient {
     const result = await this.http.postRead<{ count?: number }>("/rest/api/3/search/approximate-count", {
       jql: this.scope(jql)
     });
-    return result?.count ?? 0;
+    return result.count ?? 0;
   }
 
   /**
@@ -244,7 +237,7 @@ export class JiraClient {
    */
   async getFields(): Promise<JiraField[]> {
     return this.cache.get("fields", async () => {
-      return asArray<JiraField>(await this.http.get<unknown>("/rest/api/3/field"));
+      return asList<JiraField>(await this.http.get<unknown>("/rest/api/3/field"));
     });
   }
 
@@ -277,7 +270,7 @@ export class JiraClient {
    * @returns Matching users.
    */
   async findUsers(query: string, maxResults: number): Promise<JiraUser[]> {
-    return asArray<JiraUser>(
+    return asList<JiraUser>(
       await this.http.get<unknown>("/rest/api/3/user/search", { query, maxResults: String(maxResults) })
     );
   }
@@ -384,7 +377,7 @@ export class JiraClient {
   async getAttachments(issueKey: string): Promise<JiraAttachment[]> {
     this.guardIssue(issueKey);
     const issue = await this.http.get<JiraIssue>(issuePath(issueKey), { fields: "attachment" });
-    return Array.isArray(issue?.fields?.attachment) ? issue.fields.attachment.filter(Boolean) : [];
+    return asList<JiraAttachment>(issue.fields?.attachment);
   }
 
   /**
@@ -436,15 +429,15 @@ export class JiraClient {
     const items: T[] = [];
 
     while (items.length < maxItems) {
-      const page = await this.http.get<JiraPage>(path, {
+      const page = await this.http.get<JiraPage<T>>(path, {
         ...query,
         startAt: String(items.length),
         maxResults: "100"
       });
-      const batch = (page?.[itemsKey] ?? []) as T[];
+      const batch = asList<T>(page[itemsKey]);
       items.push(...batch);
 
-      if (!batch.length || page?.isLast === true || (page?.total !== undefined && items.length >= page.total)) {
+      if (!batch.length || page.isLast === true || (page.total !== undefined && items.length >= page.total)) {
         break;
       }
     }
@@ -483,7 +476,7 @@ export class JiraClient {
   async getTransitions(issueKey: string): Promise<JiraTransition[]> {
     this.guardIssue(issueKey);
     const result = await this.http.get<{ transitions?: JiraTransition[] }>(`${issuePath(issueKey)}/transitions`);
-    return result?.transitions ?? [];
+    return asList<JiraTransition>(result.transitions);
   }
 
   /**
@@ -499,7 +492,7 @@ export class JiraClient {
       priorities: "/rest/api/3/priority"
     };
     return this.cache.get(`reference-${kind}`, async () => {
-      return asArray<JiraReferenceItem>(await this.http.get<unknown>(paths[kind]));
+      return asList<JiraReferenceItem>(await this.http.get<unknown>(paths[kind]));
     });
   }
 
@@ -526,8 +519,8 @@ export class JiraClient {
       query.filterName = params.name;
     }
 
-    const result = await this.http.get<JiraPage>("/rest/api/3/filter/search", query);
-    return (result?.values ?? []) as JiraFilter[];
+    const result = await this.http.get<JiraPage<JiraFilter>>("/rest/api/3/filter/search", query);
+    return asList<JiraFilter>(result.values);
   }
 
   /**
@@ -642,7 +635,7 @@ export class JiraClient {
               ? { ref, from: key, label, to: ref.key as string }
               : { ref, from: ref.key as string, label, to: key };
 
-          for (const link of asArray<{
+          for (const link of asList<{
             type?: { name?: string; inward?: string; outward?: string };
             inwardIssue?: JiraIssueRef;
             outwardIssue?: JiraIssueRef;
@@ -664,7 +657,7 @@ export class JiraClient {
               found.push(other(fields.parent, "parent of", false));
             }
 
-            for (const subtask of asArray<JiraIssueRef>(fields.subtasks)) {
+            for (const subtask of asList<JiraIssueRef>(fields.subtasks)) {
               if (subtask?.key) {
                 found.push(other(subtask, "parent of", true));
               }
@@ -706,7 +699,7 @@ export class JiraClient {
    */
   async getRemoteLinks(issueKey: string): Promise<JiraRemoteLink[]> {
     this.guardIssue(issueKey);
-    return asArray<JiraRemoteLink>(await this.http.get<unknown>(`${issuePath(issueKey)}/remotelink`));
+    return asList<JiraRemoteLink>(await this.http.get<unknown>(`${issuePath(issueKey)}/remotelink`));
   }
 
   /**
@@ -725,8 +718,8 @@ export class JiraClient {
       query.projectKeyOrId = params.projectKey;
     }
 
-    const result = await this.http.get<JiraPage>("/rest/agile/1.0/board", query);
-    const boards = (result?.values ?? []) as JiraBoard[];
+    const result = await this.http.get<JiraPage<JiraBoard>>("/rest/agile/1.0/board", query);
+    const boards = asList<JiraBoard>(result.values);
     const allowlist = this.projectAllowlist;
     // A board without a project location cannot be shown to belong to an allowed project.
     return allowlist ? boards.filter((board) => allowlist.has(board.location?.projectKey)) : boards;
@@ -743,7 +736,7 @@ export class JiraClient {
     }
 
     const board = await this.http.get<JiraBoard>(`/rest/agile/1.0/board/${safePathId("board id", boardId)}`);
-    this.projectAllowlist.assert(board?.location?.projectKey);
+    this.projectAllowlist.assert(board.location?.projectKey);
   }
 
   /**
