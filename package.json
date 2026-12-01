@@ -26,7 +26,7 @@
     "dist",
     "!dist/**/*.test.js",
     "!dist/**/*.test.d.ts",
-    "!dist/test-support.*",
+    "!dist/*test-support.*",
     "!dist/*.tsbuildinfo",
     "README.md",
     ".env.example"
