@@ -76,6 +76,10 @@ const UNREADABLE_STATUSES: ReadonlySet<number> = new Set([403, 404]);
 const BATCH_FALLBACK_STATUSES: ReadonlySet<number> = new Set([400, 403, 404]);
 // `parent = X` on an issue that cannot be read is rejected as an invalid query (400).
 const CHILD_SEARCH_STATUSES: ReadonlySet<number> = new Set([400, 403, 404]);
+// With a project allowlist an attachment id says nothing about its project, so ids are only served after
+// they were listed through an allowed issue; the listing is remembered for this long.
+const ATTACHMENT_VERIFIED_TTL_MS = 5 * 60_000;
+const MAX_VERIFIED_ATTACHMENTS = 1000;
 // Issues per `key in (...)` search of the graph walk.
 const GRAPH_BATCH_SIZE = 50;
 
@@ -90,6 +94,8 @@ export class JiraClient {
   // Project keys the server may read, in the case they were configured; undefined means no limit.
   readonly allowedProjects?: string[];
   private readonly projectAllowlist?: Allowlist;
+  // Attachment ids listed through an allowed issue, with the time the listing expires; only used with an allowlist.
+  private readonly verifiedAttachments = new Map<string, number>();
 
   constructor(
     private readonly http: AtlassianHttp,
@@ -122,6 +128,21 @@ export class JiraClient {
       throw new AccessError(`${issueKey} is not an issue key, which JIRA_ALLOWED_PROJECTS requires`);
     }
     this.projectAllowlist.assert(project);
+  }
+
+  /**
+   * Runs a read that addresses one issue. Every issue-scoped method goes through here, so the key is
+   * validated as a path id and checked against the project allowlist the same way each time, before any
+   * request is made.
+   *
+   * @param issueKey Issue key from the caller.
+   * @param read The read, given the validated key.
+   * @returns What the read returns.
+   */
+  private async guarded<T>(issueKey: string, read: (key: string) => Promise<T>): Promise<T> {
+    const key = safePathId("issue key", issueKey);
+    this.guardIssue(key);
+    return read(key);
   }
 
   /**
@@ -162,21 +183,22 @@ export class JiraClient {
    * @returns Raw issue JSON.
    */
   async getIssue(issueKey: string, withRendered = false): Promise<JiraIssue> {
-    this.guardIssue(issueKey);
-    const fields = [...BASE_ISSUE_FIELDS, ...this.customFields.map((field) => field.id)];
-    const query: Record<string, string> = { fields: fields.join(",") };
+    return this.guarded(issueKey, async (key) => {
+      const fields = [...BASE_ISSUE_FIELDS, ...this.customFields.map((field) => field.id)];
+      const query: Record<string, string> = { fields: fields.join(",") };
 
-    // Rendered HTML duplicates the ADF description, so it is only fetched for raw output.
-    if (withRendered) {
-      query.expand = "renderedFields";
-    }
+      // Rendered HTML duplicates the ADF description, so it is only fetched for raw output.
+      if (withRendered) {
+        query.expand = "renderedFields";
+      }
 
-    const issue = await this.cached(`issue:${issueKey}:${withRendered}`, () =>
-      this.http.get<JiraIssue>(issuePath(issueKey), query)
-    );
-    // The key Jira answers with is the current one, which differs for an issue that was moved.
-    this.guardIssue(issue?.key ?? issueKey);
-    return issue;
+      const issue = await this.cached(`issue:${key}:${withRendered}`, () =>
+        this.http.get<JiraIssue>(issuePath(key), query)
+      );
+      // The key Jira answers with is the current one, which differs for an issue that was moved.
+      this.guardIssue(issue?.key ?? key);
+      return issue;
+    });
   }
 
   /**
@@ -296,9 +318,10 @@ export class JiraClient {
    * @returns Raw comments response.
    */
   async getComments(issueKey: string): Promise<JiraCommentPage> {
-    this.guardIssue(issueKey);
-    return this.cached(`comments:${issueKey}`, () =>
-      this.http.get<JiraCommentPage>(`${issuePath(issueKey)}/comment`, { orderBy: "created" })
+    return this.guarded(issueKey, (key) =>
+      this.cached(`comments:${key}`, () =>
+        this.http.get<JiraCommentPage>(`${issuePath(key)}/comment`, { orderBy: "created" })
+      )
     );
   }
 
@@ -310,10 +333,10 @@ export class JiraClient {
    * @returns Raw comment.
    */
   async getComment(issueKey: string, commentId: string): Promise<JiraComment> {
-    this.guardIssue(issueKey);
-    return this.cached(`comment:${issueKey}:${commentId}`, () =>
-      this.http.get<JiraComment>(`${issuePath(issueKey)}/comment/${safePathId("comment id", commentId)}`)
-    );
+    return this.guarded(issueKey, (key) => {
+      const id = safePathId("comment id", commentId);
+      return this.cached(`comment:${key}:${id}`, () => this.http.get<JiraComment>(`${issuePath(key)}/comment/${id}`));
+    });
   }
 
   /**
@@ -327,9 +350,10 @@ export class JiraClient {
     issueKey: string,
     params: { limit: number; order: "asc" | "desc"; since?: Date }
   ): Promise<{ comments: JiraComment[]; total: number }> {
-    this.guardIssue(issueKey);
-    const key = `find-comments:${issueKey}:${params.limit}:${params.order}:${params.since?.toISOString() ?? ""}`;
-    return this.cached(key, () => this.loadComments(issueKey, params));
+    return this.guarded(issueKey, (key) => {
+      const cacheKey = `find-comments:${key}:${params.limit}:${params.order}:${params.since?.toISOString() ?? ""}`;
+      return this.cached(cacheKey, () => this.loadComments(key, params));
+    });
   }
 
   /**
@@ -390,34 +414,97 @@ export class JiraClient {
    * @returns Attachment objects of the issue.
    */
   async getAttachments(issueKey: string): Promise<JiraAttachment[]> {
-    this.guardIssue(issueKey);
-    const issue = await this.http.get<JiraIssue>(issuePath(issueKey), { fields: "attachment" });
-    return asList<JiraAttachment>(issue.fields?.attachment);
+    return this.guarded(issueKey, async (key) => {
+      const issue = await this.http.get<JiraIssue>(issuePath(key), { fields: "attachment" });
+      // The key Jira answers with is the current one, which differs for an issue that was moved.
+      this.guardIssue(issue?.key ?? key);
+      const attachments = asList<JiraAttachment>(issue.fields?.attachment);
+      this.rememberAttachments(attachments);
+      return attachments;
+    });
   }
 
   /**
-   * Fetches an attachment's metadata (filename, mime type, size).
+   * Notes that attachments were listed through an allowed issue (only needed with a project allowlist).
+   *
+   * @param attachments Attachments of an allowed issue.
+   */
+  private rememberAttachments(attachments: JiraAttachment[]): void {
+    if (!this.projectAllowlist) {
+      return;
+    }
+
+    const now = Date.now();
+    for (const [id, expires] of this.verifiedAttachments) {
+      if (expires <= now || this.verifiedAttachments.size >= MAX_VERIFIED_ATTACHMENTS) {
+        this.verifiedAttachments.delete(id);
+      }
+    }
+
+    for (const attachment of attachments) {
+      this.verifiedAttachments.set(String(attachment.id), now + ATTACHMENT_VERIFIED_TTL_MS);
+    }
+  }
+
+  /**
+   * With a project allowlist, refuses an attachment that was not listed through an allowed issue, because
+   * the attachment endpoints do not say which project it belongs to.
    *
    * @param attachmentId Attachment id.
+   * @param issueKey Issue the attachment belongs to; when given, the issue is listed to check that.
+   */
+  private async assertAttachmentAllowed(attachmentId: string, issueKey?: string): Promise<void> {
+    if (!this.projectAllowlist) {
+      return;
+    }
+
+    const id = safePathId("attachment id", attachmentId);
+
+    if (issueKey) {
+      const attachments = await this.getAttachments(issueKey);
+      if (!attachments.some((attachment) => String(attachment.id) === id)) {
+        throw new Error(`Attachment ${id} does not belong to ${issueKey}`);
+      }
+      return;
+    }
+
+    if ((this.verifiedAttachments.get(id) ?? 0) <= Date.now()) {
+      throw new Error(
+        `Attachment ${id} cannot be read: JIRA_ALLOWED_PROJECTS requires the issue it belongs to (list that issue's attachments first)`
+      );
+    }
+  }
+
+  /**
+   * Fetches an attachment's metadata (filename, mime type, size). With JIRA_ALLOWED_PROJECTS the attachment
+   * must have been listed through an allowed issue (getAttachments), or `issueKey` must name that issue.
+   *
+   * @param attachmentId Attachment id.
+   * @param issueKey Issue the attachment belongs to; optional without an allowlist.
    * @returns Attachment metadata.
    */
-  async getAttachmentMeta(attachmentId: string): Promise<JiraAttachmentMeta> {
+  async getAttachmentMeta(attachmentId: string, issueKey?: string): Promise<JiraAttachmentMeta> {
+    await this.assertAttachmentAllowed(attachmentId, issueKey);
     return this.http.get<JiraAttachmentMeta>(`/rest/api/3/attachment/${safePathId("attachment id", attachmentId)}`);
   }
 
   /**
-   * Streams attachment content to a file, refusing files above the size limit.
+   * Streams attachment content to a file, refusing files above the size limit. With JIRA_ALLOWED_PROJECTS the
+   * same rule as for getAttachmentMeta applies.
    *
    * @param attachmentId Attachment id.
    * @param target File to write.
    * @param overwrite Replace an existing file.
+   * @param issueKey Issue the attachment belongs to; optional without an allowlist.
    * @returns Bytes written and mime type.
    */
   async downloadAttachment(
     attachmentId: string,
     target: string,
-    overwrite: boolean
+    overwrite: boolean,
+    issueKey?: string
   ): Promise<{ bytes: number; mimeType: string }> {
+    await this.assertAttachmentAllowed(attachmentId, issueKey);
     return this.http.downloadToFile(
       `/rest/api/3/attachment/content/${safePathId("attachment id", attachmentId)}`,
       `Jira attachment ${attachmentId}`,
@@ -467,8 +554,7 @@ export class JiraClient {
    * @returns Changelog entries.
    */
   async getChangelog(issueKey: string): Promise<JiraChangelogEntry[]> {
-    this.guardIssue(issueKey);
-    return this.listAll<JiraChangelogEntry>(`${issuePath(issueKey)}/changelog`, "values");
+    return this.guarded(issueKey, (key) => this.listAll<JiraChangelogEntry>(`${issuePath(key)}/changelog`, "values"));
   }
 
   /**
@@ -478,8 +564,7 @@ export class JiraClient {
    * @returns Worklogs in the order Jira returns them.
    */
   async getWorklogs(issueKey: string): Promise<JiraWorklog[]> {
-    this.guardIssue(issueKey);
-    return this.listAll<JiraWorklog>(`${issuePath(issueKey)}/worklog`, "worklogs");
+    return this.guarded(issueKey, (key) => this.listAll<JiraWorklog>(`${issuePath(key)}/worklog`, "worklogs"));
   }
 
   /**
@@ -489,9 +574,10 @@ export class JiraClient {
    * @returns Available transitions.
    */
   async getTransitions(issueKey: string): Promise<JiraTransition[]> {
-    this.guardIssue(issueKey);
-    const result = await this.http.get<{ transitions?: JiraTransition[] }>(`${issuePath(issueKey)}/transitions`);
-    return asList<JiraTransition>(result.transitions);
+    return this.guarded(issueKey, async (key) => {
+      const result = await this.http.get<{ transitions?: JiraTransition[] }>(`${issuePath(key)}/transitions`);
+      return asList<JiraTransition>(result.transitions);
+    });
   }
 
   /**
@@ -523,7 +609,8 @@ export class JiraClient {
   }
 
   /**
-   * Searches saved filters visible to the user.
+   * Searches saved filters visible to the user. A filter holds only a name and JQL, never issue content;
+   * running one goes through searchIssues, which applies the project allowlist to its JQL.
    *
    * @param params Optional name filter and page size.
    * @returns Matching filters.
@@ -539,7 +626,8 @@ export class JiraClient {
   }
 
   /**
-   * Fetches one saved filter with its JQL.
+   * Fetches one saved filter with its JQL. Like findFilters this exposes no issue content; the JQL only
+   * takes effect through searchIssues, which restricts it to the allowed projects.
    *
    * @param filterId Filter id.
    * @returns The filter.
@@ -561,8 +649,7 @@ export class JiraClient {
    * @returns Visited issues and the relations between them.
    */
   async getIssueGraph(issueKey: string, options: GraphOptions): Promise<JiraIssueGraph> {
-    this.guardIssue(issueKey);
-    return walkIssueGraph(this.graphSource(), issueKey, options);
+    return this.guarded(issueKey, (key) => walkIssueGraph(this.graphSource(), key, options));
   }
 
   /**
@@ -612,14 +699,14 @@ export class JiraClient {
    * @returns The issue with the graph fields.
    */
   private async getLeanIssue(issueKey: string): Promise<JiraIssue> {
-    this.guardIssue(issueKey);
-    const path = issuePath(issueKey);
-    const issue = await this.cached(`issue-lean:${issueKey}`, () =>
-      this.http.get<JiraIssue>(path, { fields: GRAPH_ISSUE_FIELDS })
-    );
-    // The key Jira answers with is the current one, which differs for an issue that was moved.
-    this.guardIssue(issue?.key ?? issueKey);
-    return issue;
+    return this.guarded(issueKey, async (key) => {
+      const issue = await this.cached(`issue-lean:${key}`, () =>
+        this.http.get<JiraIssue>(issuePath(key), { fields: GRAPH_ISSUE_FIELDS })
+      );
+      // The key Jira answers with is the current one, which differs for an issue that was moved.
+      this.guardIssue(issue?.key ?? key);
+      return issue;
+    });
   }
 
   /**
@@ -663,13 +750,14 @@ export class JiraClient {
    * @returns Up to 50 children with summary, status and type.
    */
   private async getChildRefs(issueKey: string): Promise<JiraIssueRef[]> {
-    this.guardIssue(issueKey);
-    const result = await this.http.get<JiraSearchResult>("/rest/api/3/search/jql", {
-      jql: this.scope(`parent = ${jqlString(issueKey)}`),
-      maxResults: "50",
-      fields: "summary,status,issuetype"
+    return this.guarded(issueKey, async (key) => {
+      const result = await this.http.get<JiraSearchResult>("/rest/api/3/search/jql", {
+        jql: this.scope(`parent = ${jqlString(key)}`),
+        maxResults: "50",
+        fields: "summary,status,issuetype"
+      });
+      return this.onlyAllowed(asList<JiraIssue>(result?.issues));
     });
-    return this.onlyAllowed(asList<JiraIssue>(result?.issues));
   }
 
   /**
@@ -679,8 +767,9 @@ export class JiraClient {
    * @returns Remote links.
    */
   async getRemoteLinks(issueKey: string): Promise<JiraRemoteLink[]> {
-    this.guardIssue(issueKey);
-    return asList<JiraRemoteLink>(await this.http.get<unknown>(`${issuePath(issueKey)}/remotelink`));
+    return this.guarded(issueKey, async (key) =>
+      asList<JiraRemoteLink>(await this.http.get<unknown>(`${issuePath(key)}/remotelink`))
+    );
   }
 
   /**
@@ -737,7 +826,8 @@ export class JiraClient {
   }
 
   /**
-   * Fetches the issues of a sprint, one page at a time.
+   * Fetches the issues of a sprint, one page at a time. The agile API cannot filter by project, so with
+   * JIRA_ALLOWED_PROJECTS the issues of other projects are removed from every page (`total` still counts them).
    *
    * @param sprintId Sprint id.
    * @param params Page size and offset.

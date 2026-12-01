@@ -95,8 +95,24 @@ export class ConfluenceClient {
       return;
     }
 
-    const page = await this.cache.get(`page-space:${pageId}`, () => this.http.get<ConfluencePage>(pagePath(pageId)));
-    await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
+    const id = safePathId("page id", pageId);
+    const page = await this.cache.get(`page-space:${id}`, () => this.http.get<ConfluencePage>(pagePath(id)));
+    await this.guardSpaceId(page?.spaceId, `Page ${id}`);
+  }
+
+  /**
+   * Remembers the space of a page that was just loaded and passed the allowlist, so the guard of the next
+   * call for the same page needs no request of its own.
+   *
+   * @param pageId Id of the page.
+   * @param page The loaded page, which is in an allowed space.
+   */
+  private rememberPageSpace(pageId: string, page: ConfluencePage): void {
+    if (this.spaceAllowlist) {
+      void this.cache.get(`page-space:${safePathId("page id", pageId)}`, () =>
+        Promise.resolve({ spaceId: page.spaceId })
+      );
+    }
   }
 
   get baseUrl(): string {
@@ -115,6 +131,7 @@ export class ConfluenceClient {
       "include-labels": "true"
     });
     await this.guardSpaceId(page?.spaceId, `Page ${pageId}`);
+    this.rememberPageSpace(pageId, page);
     return page;
   }
 
