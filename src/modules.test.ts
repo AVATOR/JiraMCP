@@ -1,8 +1,11 @@
 // Unit tests for the modules split out of server.ts; the MCP-level behaviour lives in server.test.ts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { ReferenceCache } from "./cache.js";
-import { AtlassianHttp } from "./http.js";
+import { AtlassianHttp, type HttpTimeouts } from "./http.js";
 import { matchesQuery, toTextResult } from "./tools/shared.js";
 
 test("ReferenceCache shares one in-flight load between concurrent callers", async () => {
@@ -151,4 +154,122 @@ test("a base URL must be https, plain http only for localhost", () => {
   assert.throws(() => new AtlassianHttp(config("http://localhost.evil.example")), /must use https/);
   assert.throws(() => new AtlassianHttp(config("ftp://x.atlassian.net")), /must use https/);
   assert.throws(() => new AtlassianHttp(config("x.atlassian.net")), /not a valid URL/);
+});
+
+const DOWNLOAD_CONFIG = { baseUrl: "https://x.atlassian.net", email: "a@b.c", apiToken: "t" };
+
+/**
+ * A fetch whose response body trickles in like a slow network, and which, like the real one, errors
+ * the body stream when the request signal aborts.
+ *
+ * @param chunks Chunks to deliver.
+ * @param delayMs Pause before each chunk.
+ * @param stallAfter When set, the body goes silent (without ending) after that many chunks.
+ * @param headersDelayMs Pause before the headers arrive.
+ * @returns The fetch plus a flag telling whether the body was cancelled.
+ */
+function trickleFetch(chunks: string[], delayMs: number, stallAfter?: number, headersDelayMs = 0) {
+  const state = { cancelled: false };
+  const fetchImpl = ((_input: URL, init?: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      const signal = init?.signal;
+      const timer = setTimeout(() => {
+        let sent = 0;
+        let ticker: NodeJS.Timeout | undefined;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            signal?.addEventListener("abort", () => {
+              clearInterval(ticker);
+              controller.error(signal.reason);
+            });
+            ticker = setInterval(() => {
+              if (sent === stallAfter) {
+                clearInterval(ticker);
+              } else if (sent < chunks.length) {
+                controller.enqueue(new TextEncoder().encode(chunks[sent++]));
+              } else {
+                clearInterval(ticker);
+                controller.close();
+              }
+            }, delayMs);
+          },
+          cancel() {
+            state.cancelled = true;
+            clearInterval(ticker);
+          }
+        });
+        resolve(new Response(body, { headers: { "content-type": "text/plain" } }));
+      }, headersDelayMs);
+      signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(signal.reason as Error);
+      });
+    })) as unknown as typeof fetch;
+
+  return { fetchImpl, state };
+}
+
+/**
+ * Runs a download into a fresh temp directory.
+ *
+ * @param fetchImpl Fake fetch.
+ * @param timeouts Shortened timeouts.
+ * @returns The outcome and the target path.
+ */
+async function download(fetchImpl: typeof fetch, timeouts: HttpTimeouts) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "jira-mcp-http-"));
+  const target = path.join(dir, "file.bin");
+  const http = new AtlassianHttp(DOWNLOAD_CONFIG, fetchImpl, undefined, undefined, timeouts);
+
+  try {
+    let value: { bytes: number; mimeType: string } | undefined;
+    let error: Error | undefined;
+
+    try {
+      value = await http.downloadToFile("/file", "file.bin", target, false);
+    } catch (caught) {
+      error = caught as Error;
+    }
+
+    const content = await readFile(target, "utf8").catch(() => undefined);
+    return { value, error, content, exists: content !== undefined };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a download that outlives the request timeout completes while its body keeps flowing", async () => {
+  const { fetchImpl } = trickleFetch(["a", "b", "c", "d", "e", "f"], 40);
+
+  // 6 chunks x 40 ms is well past the 100 ms request timeout, but no pause comes near the idle limit.
+  const result = await download(fetchImpl, { requestMs: 100, downloadIdleMs: 500 });
+
+  assert.equal(result.error, undefined);
+  assert.deepEqual(result.value, { bytes: 6, mimeType: "text/plain" });
+  assert.equal(result.content, "abcdef");
+});
+
+test("a download that stalls is cut off by the idle timeout, cancelled and leaves no file", async () => {
+  const { fetchImpl, state } = trickleFetch(["a", "b", "c"], 20, 2);
+
+  const result = await download(fetchImpl, { requestMs: 2_000, downloadIdleMs: 150 });
+
+  assert.match(result.error?.message ?? "", /Attachment file\.bin stalled: no data for/);
+  assert.equal(result.exists, false);
+  assert.equal(state.cancelled, true);
+});
+
+test("the request timeout still bounds the wait for download headers", async () => {
+  const { fetchImpl } = trickleFetch(["a"], 10, undefined, 2_000);
+
+  const result = await download(fetchImpl, { requestMs: 80, downloadIdleMs: 500 });
+
+  assert.equal(result.error?.name, "TimeoutError");
+});
+
+test("JSON calls keep the request timeout over headers and body", async () => {
+  const { fetchImpl } = trickleFetch(["{", '"a"', ":1", "}"], 60);
+  const http = new AtlassianHttp(DOWNLOAD_CONFIG, fetchImpl, undefined, undefined, { requestMs: 100 });
+
+  await assert.rejects(http.get("/slow"), (error: Error) => error.name === "TimeoutError");
 });

@@ -7,7 +7,11 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { baseUrlProblem, basicAuthHeader } from "./auth.js";
 import type { JsonValue } from "./types.js";
 
-const REQUEST_TIMEOUT_MS = 30_000;
+// How long a request may wait for the response headers. JSON calls also read their body within
+// this budget; downloads stream their body afterwards under the idle timeout below.
+export const REQUEST_TIMEOUT_MS = 30_000;
+// A download is cut off when no bytes arrive for this long, however large the file still is.
+export const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 3;
 // Everything one request may spend, retries and waiting included. MCP clients typically give up
 // after about a minute, so a longer budget only burns Atlassian quota for an answer nobody reads.
@@ -24,6 +28,20 @@ export type HttpConfig = {
   baseUrl: string;
   email: string;
   apiToken: string;
+};
+
+/** Timeouts that tests shorten; production uses the defaults above. */
+export type HttpTimeouts = {
+  /** Wait for response headers (and, for JSON calls, the body). */
+  requestMs?: number;
+  /** Longest pause between two chunks of a download. */
+  downloadIdleMs?: number;
+};
+
+/** How `send` treats the request timeout. */
+type SendOptions = {
+  /** The timeout covers the headers only; the caller streams the body and guards it itself. */
+  headersOnly?: boolean;
 };
 
 /**
@@ -60,6 +78,21 @@ export function retryDelayMs(response: Response, attempt: number): number {
 }
 
 /**
+ * An abort signal that fires after the given time unless stopped; used to bound the wait for
+ * response headers without also cutting off a body that is still flowing.
+ *
+ * @param ms Time to wait for the headers.
+ * @returns The signal and a function that disarms it once the headers are in.
+ */
+function headersTimeout(ms: number): { signal: AbortSignal; stop: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  }, ms);
+  return { signal: controller.signal, stop: () => clearTimeout(timer) };
+}
+
+/**
  * Keeps only the start of a response body for error messages; error pages can be full HTML documents.
  *
  * @param text Response body.
@@ -84,7 +117,8 @@ export class AtlassianHttp {
     config: HttpConfig,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly debugLog?: (line: string) => void,
-    private readonly observe?: (event: UpstreamEvent) => void
+    private readonly observe?: (event: UpstreamEvent) => void,
+    private readonly timeouts: HttpTimeouts = {}
   ) {
     const problem = baseUrlProblem(config.baseUrl);
     if (problem) {
@@ -112,15 +146,19 @@ export class AtlassianHttp {
    * @param url Request URL.
    * @param accept Accept header value.
    * @param body JSON body; when given the request is a POST, which callers may only do for allowlisted read endpoints.
+   * @param options Timeout handling; by default the timeout also covers reading the body.
    * @returns The response, after retries.
    */
-  private async send(url: URL, accept: string, body?: string): Promise<Response> {
+  private async send(url: URL, accept: string, body?: string, options: SendOptions = {}): Promise<Response> {
     const method = body === undefined ? "GET" : "POST";
     const deadline = Date.now() + REQUEST_DEADLINE_MS;
+    const requestMs = this.timeouts.requestMs ?? REQUEST_TIMEOUT_MS;
 
     for (let attempt = 0; ; attempt++) {
       const started = Date.now();
       let response: Response;
+      const timeoutMs = Math.max(1, Math.min(requestMs, deadline - Date.now()));
+      const limit = options.headersOnly ? headersTimeout(timeoutMs) : undefined;
 
       try {
         response = await this.fetchImpl(url, {
@@ -132,9 +170,11 @@ export class AtlassianHttp {
           },
           body,
           redirect: "follow",
-          signal: AbortSignal.timeout(Math.max(1, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now())))
+          signal: limit ? limit.signal : AbortSignal.timeout(timeoutMs)
         });
+        limit?.stop();
       } catch (error) {
+        limit?.stop();
         this.log(method, url, `failed: ${error instanceof Error ? error.message : String(error)}`, started, attempt);
         this.observe?.({ outcome: "error", retry: attempt > 0, durationMs: Date.now() - started });
         throw error;
@@ -250,7 +290,8 @@ export class AtlassianHttp {
     target: string,
     overwrite: boolean
   ): Promise<{ bytes: number; mimeType: string }> {
-    const response = await this.fetchWithRetry(new URL(`${this.baseUrl}${path}`), "*/*");
+    // Only the wait for the headers is timed; the body can legitimately take minutes.
+    const response = await this.send(new URL(`${this.baseUrl}${path}`), "*/*", undefined, { headersOnly: true });
 
     if (!response.ok) {
       throw new Error(`Attachment download failed (${response.status} ${response.statusText}) for ${label}`);
@@ -263,11 +304,22 @@ export class AtlassianHttp {
     }
 
     const mimeType = (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0].trim();
+    const idleMs = this.timeouts.downloadIdleMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
     let bytes = 0;
+    let idleTimer: NodeJS.Timeout | undefined;
+
+    // A stalled transfer is cut off; every chunk that arrives restarts the clock.
+    const armIdleTimer = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        limiter.destroy(new Error(`Attachment ${label} stalled: no data for ${Math.round(idleMs / 1000)} s`));
+      }, idleMs);
+    };
 
     // The announced length can be missing or wrong, so the limit is enforced on the stream too.
     const limiter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
+        armIdleTimer();
         bytes += chunk.length;
         callback(
           bytes > MAX_DOWNLOAD_BYTES
@@ -279,6 +331,7 @@ export class AtlassianHttp {
     });
 
     try {
+      armIdleTimer();
       await pipeline(
         response.body ? Readable.fromWeb(response.body as WebReadableStream) : Readable.from([]),
         limiter,
@@ -292,6 +345,8 @@ export class AtlassianHttp {
       // Do not leave a truncated file behind.
       await unlink(target).catch(() => undefined);
       throw error;
+    } finally {
+      clearTimeout(idleTimer);
     }
 
     return { bytes, mimeType };
