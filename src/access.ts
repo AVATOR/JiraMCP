@@ -18,6 +18,16 @@ export function parseAllowlist(raw: string | undefined): string[] | undefined {
 }
 
 /**
+ * Raised when a project or space is refused by an allowlist, so callers can tell a refusal from a failed request.
+ */
+export class AccessError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AccessError";
+  }
+}
+
+/**
  * Case-insensitive set of allowed keys with a name for error messages.
  */
 export class Allowlist {
@@ -46,7 +56,7 @@ export class Allowlist {
    */
   assert(key: string | undefined): void {
     if (!this.has(key)) {
-      throw new Error(`${this.label} ${key ?? "(unknown)"} is not allowed by ${this.variable}`);
+      throw new AccessError(`${this.label} ${key ?? "(unknown)"} is not allowed by ${this.variable}`);
     }
   }
 }

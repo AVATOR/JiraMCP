@@ -1,8 +1,15 @@
 import type { ReferenceCache } from "./cache.js";
 import { MAX_LIST_PAGES, type AtlassianHttp } from "./http.js";
-import { Allowlist, projectOfIssue, scopeJql } from "./access.js";
+import { AccessError, Allowlist, projectOfIssue, scopeJql } from "./access.js";
 import { safePathId } from "./ids.js";
 import { asList } from "./lists.js";
+import {
+  GRAPH_ISSUE_FIELDS,
+  httpStatusOf,
+  walkIssueGraph,
+  type GraphOptions,
+  type GraphSource
+} from "./issue-graph.js";
 import { jqlString } from "./query.js";
 import type {
   CustomFieldMapping,
@@ -14,8 +21,6 @@ import type {
   JiraCommentPage,
   JiraField,
   JiraFilter,
-  JiraGraphEdge,
-  JiraGraphNode,
   JiraIssue,
   JiraIssueGraph,
   JiraIssueRef,
@@ -65,6 +70,15 @@ const SEARCH_FIELDS = "summary,status,issuetype,priority,assignee,project,create
  * @param issueKey Issue key or numeric issue id.
  * @returns Path of the issue resource.
  */
+// An issue the token cannot read answers 403, a missing one 404.
+const UNREADABLE_STATUSES: ReadonlySet<number> = new Set([403, 404]);
+// A `key in (...)` search with one unreadable key is rejected as a whole (400); the issues are then read one by one.
+const BATCH_FALLBACK_STATUSES: ReadonlySet<number> = new Set([400, 403, 404]);
+// `parent = X` on an issue that cannot be read is rejected as an invalid query (400).
+const CHILD_SEARCH_STATUSES: ReadonlySet<number> = new Set([400, 403, 404]);
+// Issues per `key in (...)` search of the graph walk.
+const GRAPH_BATCH_SIZE = 50;
+
 const issuePath = (issueKey: string) => `/rest/api/3/issue/${safePathId("issue key", issueKey)}`;
 
 /**
@@ -105,7 +119,7 @@ export class JiraClient {
 
     const project = projectOfIssue(issueKey);
     if (!project) {
-      throw new Error(`${issueKey} is not an issue key, which JIRA_ALLOWED_PROJECTS requires`);
+      throw new AccessError(`${issueKey} is not an issue key, which JIRA_ALLOWED_PROJECTS requires`);
     }
     this.projectAllowlist.assert(project);
   }
@@ -536,7 +550,8 @@ export class JiraClient {
   /**
    * Walks the links of an issue breadth first: issue links, parent and subtasks, and optionally the
    * children of each issue (a JQL search on `parent`). Issues of other projects than the allowed ones
-   * are left out, and an issue that cannot be read stays in the graph without its own links.
+   * are left out, and an issue that cannot be read (no access, gone) stays in the graph without its own
+   * links. Any other failure, such as a rejected token or an unreachable site, fails the whole call.
    *
    * @param issueKey Issue the walk starts at.
    * @param options depth: levels to follow; maxNodes: stop after this many issues; linkTypes: only issue
@@ -544,151 +559,116 @@ export class JiraClient {
    *   up issues whose parent is a visited issue.
    * @returns Visited issues and the relations between them.
    */
-  async getIssueGraph(
-    issueKey: string,
-    options: { depth: number; maxNodes: number; linkTypes?: string[]; hierarchy: boolean; children: boolean }
-  ): Promise<JiraIssueGraph> {
+  async getIssueGraph(issueKey: string, options: GraphOptions): Promise<JiraIssueGraph> {
     this.guardIssue(issueKey);
-    const wanted = options.linkTypes?.map((name) => name.trim().toLowerCase()).filter(Boolean);
-    const nodes = new Map<string, JiraGraphNode>();
-    const edges = new Map<string, JiraGraphEdge>();
-    let truncated = false;
+    return walkIssueGraph(this.graphSource(), issueKey, options);
+  }
 
-    const allowed = (key: string | undefined): key is string =>
-      Boolean(key) && (!this.projectAllowlist || this.projectAllowlist.has(projectOfIssue(key)));
-
-    const addEdge = (from: string, label: string, to: string) => {
-      edges.set(`${from}|${label}|${to}`, { from, label, to });
+  /**
+   * The data source of the issue graph walk: lean reads that treat "cannot be read" as an absent issue.
+   *
+   * @returns Source for walkIssueGraph.
+   */
+  private graphSource(): GraphSource {
+    return {
+      fetchIssue: (key) => this.unreadableAs(() => this.getLeanIssue(key), undefined),
+      fetchIssues: (keys) => this.getLeanIssues(keys),
+      searchChildren: (key) => this.unreadableAs(() => this.getChildRefs(key), [], CHILD_SEARCH_STATUSES),
+      allowed: (key) => Boolean(key) && (!this.projectAllowlist || this.projectAllowlist.has(projectOfIssue(key)))
     };
+  }
 
-    // Registers an issue seen through a link, filling in what the reference carries; false when the
-    // node limit leaves no room for it.
-    const touch = (ref: JiraIssueRef, depth: number): boolean => {
-      const key = ref.key as string;
-      const known = nodes.get(key);
-
-      if (known) {
-        known.summary ??= ref.fields?.summary;
-        known.status ??= ref.fields?.status?.name;
-        known.type ??= ref.fields?.issuetype?.name;
-        return true;
+  /**
+   * Runs a read for the graph walk; an issue that cannot be read gives `fallback` and everything else is
+   * rethrown. An allowlist refusal counts as unreadable, so one link that moved into a forbidden project
+   * does not fail the whole graph.
+   *
+   * @param read The read.
+   * @param fallback Result for an unreadable issue.
+   * @param statuses HTTP statuses that mean "cannot be read" for this read.
+   * @returns The read's result or the fallback.
+   */
+  private async unreadableAs<T, F>(
+    read: () => Promise<T>,
+    fallback: F,
+    statuses: ReadonlySet<number> = UNREADABLE_STATUSES
+  ): Promise<T | F> {
+    try {
+      return await read();
+    } catch (error) {
+      const status = httpStatusOf(error);
+      if (error instanceof AccessError || (status !== undefined && statuses.has(status))) {
+        return fallback;
       }
+      throw error;
+    }
+  }
 
-      if (nodes.size >= options.maxNodes) {
-        truncated = true;
-        return false;
-      }
+  /**
+   * Fetches only what the graph walk needs from an issue, not its description or custom fields.
+   *
+   * @param issueKey Issue key.
+   * @returns The issue with the graph fields.
+   */
+  private async getLeanIssue(issueKey: string): Promise<JiraIssue> {
+    this.guardIssue(issueKey);
+    const path = issuePath(issueKey);
+    const issue = await this.cached(`issue-lean:${issueKey}`, () =>
+      this.http.get<JiraIssue>(path, { fields: GRAPH_ISSUE_FIELDS })
+    );
+    // The key Jira answers with is the current one, which differs for an issue that was moved.
+    this.guardIssue(issue?.key ?? issueKey);
+    return issue;
+  }
 
-      nodes.set(key, {
-        key,
-        summary: ref.fields?.summary,
-        status: ref.fields?.status?.name,
-        type: ref.fields?.issuetype?.name,
-        depth
-      });
-      return true;
-    };
+  /**
+   * Fetches several issues with one `key in (...)` search. An unreadable key fails the whole query, so a
+   * rejected query gives no issues and the caller reads them one by one instead. Keys the search does not
+   * return (moved issues, projects outside the allowlist) are left for that too.
+   *
+   * @param issueKeys Issue keys.
+   * @returns The issues found, by the key they were asked for.
+   */
+  private async getLeanIssues(issueKeys: string[]): Promise<Map<string, JiraIssue>> {
+    const found = new Map<string, JiraIssue>();
 
-    const matchesType = (type: { name?: string; inward?: string; outward?: string } | undefined) =>
-      !wanted?.length ||
-      [type?.name, type?.inward, type?.outward].some((value) => value && wanted.includes(value.toLowerCase()));
+    for (let start = 0; start < issueKeys.length; start += GRAPH_BATCH_SIZE) {
+      const keys = issueKeys.slice(start, start + GRAPH_BATCH_SIZE);
+      const result = await this.unreadableAs(
+        () =>
+          this.http.get<JiraSearchResult>("/rest/api/3/search/jql", {
+            jql: this.scope(`key in (${keys.map(jqlString).join(", ")})`),
+            maxResults: String(keys.length),
+            fields: GRAPH_ISSUE_FIELDS
+          }),
+        undefined,
+        BATCH_FALLBACK_STATUSES
+      );
 
-    nodes.set(issueKey, { key: issueKey, depth: 0 });
-    let frontier = [issueKey];
-
-    for (let level = 0; level < options.depth && frontier.length; level++) {
-      const next: string[] = [];
-
-      // A few issues at a time keeps a wide level from flooding Atlassian with requests.
-      for (let start = 0; start < frontier.length; start += 5) {
-        const batch = frontier.slice(start, start + 5);
-        const loaded = await Promise.all(
-          batch.map(async (key) => {
-            try {
-              const issue = await this.getIssue(key);
-              const children = options.children
-                ? await this.searchIssues({ jql: `parent = ${jqlString(key)}`, maxResults: 50 })
-                : undefined;
-              return { key, issue, children: children?.issues ?? [] };
-            } catch {
-              return { key, issue: undefined, children: [] };
-            }
-          })
-        );
-
-        for (const { key, issue, children } of loaded) {
-          const node = nodes.get(key) as JiraGraphNode;
-
-          if (!issue) {
-            node.unavailable = true;
-            continue;
-          }
-
-          const fields = issue.fields ?? {};
-          node.summary ??= fields.summary;
-          node.status ??= fields.status?.name;
-          node.type ??= fields.issuetype?.name;
-
-          const found: { ref: JiraIssueRef; from: string; label: string; to: string }[] = [];
-          const other = (ref: JiraIssueRef, label: string, ownIsSource: boolean) =>
-            ownIsSource
-              ? { ref, from: key, label, to: ref.key as string }
-              : { ref, from: ref.key as string, label, to: key };
-
-          for (const link of asList<{
-            type?: { name?: string; inward?: string; outward?: string };
-            inwardIssue?: JiraIssueRef;
-            outwardIssue?: JiraIssueRef;
-          }>(fields.issuelinks)) {
-            if (!matchesType(link?.type)) {
-              continue;
-            }
-
-            // Edges are stored in the outward wording, "A blocks B", whichever side the link was read from.
-            if (link?.outwardIssue?.key) {
-              found.push(other(link.outwardIssue, link.type?.outward ?? link.type?.name ?? "relates to", true));
-            } else if (link?.inwardIssue?.key) {
-              found.push(other(link.inwardIssue, link.type?.outward ?? link.type?.name ?? "relates to", false));
-            }
-          }
-
-          if (options.hierarchy) {
-            if (fields.parent?.key) {
-              found.push(other(fields.parent, "parent of", false));
-            }
-
-            for (const subtask of asList<JiraIssueRef>(fields.subtasks)) {
-              if (subtask?.key) {
-                found.push(other(subtask, "parent of", true));
-              }
-            }
-          }
-
-          for (const child of children) {
-            if (child?.key) {
-              found.push(other(child, "parent of", true));
-            }
-          }
-
-          for (const { ref, from, label, to } of found) {
-            if (!allowed(ref.key)) {
-              continue;
-            }
-
-            if (touch(ref, level + 1)) {
-              addEdge(from, label, to);
-              if ((nodes.get(ref.key) as JiraGraphNode).depth === level + 1 && !next.includes(ref.key)) {
-                next.push(ref.key);
-              }
-            }
-          }
+      for (const issue of this.onlyAllowed(asList<JiraIssue>(result?.issues))) {
+        if (issue.key && keys.includes(issue.key)) {
+          found.set(issue.key, issue);
         }
       }
-
-      frontier = next;
     }
 
-    return { root: issueKey, nodes: [...nodes.values()], edges: [...edges.values()], depth: options.depth, truncated };
+    return found;
+  }
+
+  /**
+   * Lists the issues whose parent is the given issue (epic children, subtasks).
+   *
+   * @param issueKey Parent issue key.
+   * @returns Up to 50 children with summary, status and type.
+   */
+  private async getChildRefs(issueKey: string): Promise<JiraIssueRef[]> {
+    this.guardIssue(issueKey);
+    const result = await this.http.get<JiraSearchResult>("/rest/api/3/search/jql", {
+      jql: this.scope(`parent = ${jqlString(issueKey)}`),
+      maxResults: "50",
+      fields: "summary,status,issuetype"
+    });
+    return this.onlyAllowed(asList<JiraIssue>(result?.issues));
   }
 
   /**
