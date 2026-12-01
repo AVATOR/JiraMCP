@@ -23,3 +23,8 @@ coverage
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# MCP client configs written by jira-mcp-add: they hold the API token in plain text
+.mcp.json
+.cursor/mcp.json
+.vscode/mcp.json
