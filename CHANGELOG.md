@@ -20,13 +20,44 @@
   the relations between them in one call.
 - `jira-mcp-add --stdin` reads the answers from piped input, for scripted setup.
 
+### Changed
+
+- **Keychain tokens are bound to their site.** `JIRA_API_TOKEN_KEYCHAIN` must equal `jira-mcp:<host of JIRA_BASE_URL>`
+  (what the wizard writes); a service name set by hand for another site is refused at startup. Re-run
+  `jira-mcp-add --keychain` or rename the item.
+- Generated configs run `npx -y jira-readonly-mcp@<version>` of the release that wrote them instead of the newest one.
+- `AtlassianHttp.get` accepts JSON only: a successful answer that is not JSON (an SSO or login page, a wrong base
+  URL) is an error instead of being passed on as data.
+- Under `JIRA_ALLOWED_PROJECTS`, an attachment is only downloaded when it was listed through an allowed issue.
+- `jira_get_issue_context` describes its nested sections loosely in `outputSchema`; the `tools/list` payload is
+  about 12% smaller and its order changed. Results carry `untrusted: true` in `structuredContent`, stated once in
+  the server instructions.
+- Comment walks with `since` stop after 20 pages. Build output no longer contains tests; they compile to `dist-test`.
+
+### Performance
+
+- `jira_get_issue_context`, `confluence_get_page` and the search tools run their independent requests concurrently.
+- `jira_get_issue_links` reads only the fields it needs and looks up whole levels with one query.
+- `jira_get_changelog` and the context tool read the newest history entries directly instead of walking all pages.
+- Confluence pages and versions are cached for the short issue TTL; issue keys share a cache entry across letter case.
+- Downloads are no longer cut off after 30 seconds: only the wait for headers and stalls in the stream time out.
+- `structuredContent` obeys the same size cap as the Markdown and bodies are converted once per call.
+
 ### Security
+
+- A Keychain item is read only for the site it belongs to, and `jira-mcp-add --list` sends nothing over plain http.
+- Ids placed into API paths (issue, filter, sprint, board, comment, attachment, page ids) reject `.`, `..` and
+  slashes; attachment downloads into the default directory are checked against symlinks like explicit paths.
+- A page moved into a forbidden space stays readable for at most 60 seconds (was 10 minutes).
 
 - `npm audit fix` for transitive dependencies (cross-spawn, body-parser, hono, fast-uri).
 - `.mcp.json`, `.cursor/mcp.json` and `.vscode/mcp.json` are in `.gitignore`: the wizard writes the API token there.
 
 ### Fixed
 
+- `jira_get_changelog` and `jira_get_issue_context` no longer lose the newest entries of long histories.
+- The link graph only treats unreadable (403/404) issues as unavailable; an expired token or rate limit now fails the
+  call instead of returning an empty graph.
 - The `jira-mcp-add --list` test no longer reads the developer's real `~/.claude.json`.
 
 ## 0.3.0

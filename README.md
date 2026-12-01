@@ -75,7 +75,8 @@ Notes:
   `issueKey` so the attachment can be tied to a project. Users, fields and statuses are not scoped.
 - **Keeping the token in the macOS Keychain.** Instead of a plain-text `JIRA_API_TOKEN` in `.env` or
   the client config, the server can read it from the Keychain: set `JIRA_API_TOKEN_KEYCHAIN` to the
-  Keychain _service_ name; the _account_ is `JIRA_EMAIL`. `JIRA_API_TOKEN`, when set, wins.
+  Keychain _service_ name, which must be `jira-mcp:<host of JIRA_BASE_URL>` (the server refuses other
+  items, so a config or `.env` from elsewhere cannot make it hand a secret to another site); the _account_ is `JIRA_EMAIL`. `JIRA_API_TOKEN`, when set, wins.
   `npx jira-mcp-add --keychain` (or answering yes when the wizard asks, on macOS) stores the token
   under `jira-mcp:<your-site>.atlassian.net` and writes only that name into the config. By hand:
   `security add-generic-password -s jira-mcp:your-company.atlassian.net -a you@example.com -w`
