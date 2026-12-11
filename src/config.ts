@@ -1,7 +1,9 @@
 import os from "node:os";
 import path from "node:path";
 import { parseAllowlist } from "./access.js";
-import { resolveApiToken } from "./keychain.js";
+import { CHROME_SESSION_HINT } from "./auth.js";
+import { chromeProfileOf, readChromeSessionCookie } from "./chrome-cookies.js";
+import { resolveApiToken, resolveSessionCookie } from "./keychain.js";
 import { DEFAULT_MAX_RESPONSE_CHARS, type ServerLimits } from "./limits.js";
 import type { CustomFieldMapping, JiraClientConfig } from "./types.js";
 
@@ -150,13 +152,50 @@ export function parseMaxResponseChars(raw: string | undefined): number {
  *
  * @param env Environment variables, normally `process.env`.
  * @param resolveToken Finds the API token (JIRA_API_TOKEN or the Keychain); replaceable in tests.
+ * @param resolveCookie Finds the session cookie (JIRA_SESSION_COOKIE or the Keychain); replaceable in tests.
+ * @param readChrome Reads the session cookie from Chrome (JIRA_SESSION_COOKIE_FROM); replaceable in tests.
  * @returns Validated settings; throws with the variable's name when one is missing or invalid.
  */
-export async function loadConfig(env: Env, resolveToken: typeof resolveApiToken = resolveApiToken): Promise<AppConfig> {
+export async function loadConfig(
+  env: Env,
+  resolveToken: typeof resolveApiToken = resolveApiToken,
+  resolveCookie: typeof resolveSessionCookie = resolveSessionCookie,
+  readChrome: typeof readChromeSessionCookie = readChromeSessionCookie
+): Promise<AppConfig> {
+  const baseUrl = requiredEnv(env, "JIRA_BASE_URL");
+  const chromeSource = env.JIRA_SESSION_COOKIE_FROM?.trim();
+  const sources = [
+    Boolean(env.JIRA_API_TOKEN?.trim() || env.JIRA_API_TOKEN_KEYCHAIN?.trim()) &&
+      "an API token (JIRA_API_TOKEN / JIRA_API_TOKEN_KEYCHAIN)",
+    Boolean(env.JIRA_SESSION_COOKIE?.trim() || env.JIRA_SESSION_COOKIE_KEYCHAIN?.trim()) &&
+      "a session cookie (JIRA_SESSION_COOKIE / JIRA_SESSION_COOKIE_KEYCHAIN)",
+    Boolean(chromeSource) && "the session cookie from Chrome (JIRA_SESSION_COOKIE_FROM)"
+  ].filter(Boolean);
+
+  if (sources.length > 1) {
+    throw new Error(`Set only one way to sign in to Jira, not ${sources.join(" and ")}`);
+  }
+
+  const cookieSet = Boolean(env.JIRA_SESSION_COOKIE?.trim() || env.JIRA_SESSION_COOKIE_KEYCHAIN?.trim());
+
+  if (chromeSource) {
+    // Checked now so a wrong value fails at startup; the cookie itself is read on first use.
+    chromeProfileOf(chromeSource);
+  }
+
+  // The session cookie signs in as whoever is signed in to the browser, so no email is needed.
+  const credentials = chromeSource
+    ? { reloadSessionCookie: () => readChrome(baseUrl, chromeSource), sessionExpiredHint: CHROME_SESSION_HINT }
+    : cookieSet
+      ? {
+          sessionCookie: await resolveCookie(env),
+          // A cookie in the Keychain can be refreshed while the server runs; one in the config cannot.
+          reloadSessionCookie: env.JIRA_SESSION_COOKIE?.trim() ? undefined : () => resolveCookie(env)
+        }
+      : { email: requiredEnv(env, "JIRA_EMAIL"), apiToken: await resolveToken(env) };
   const jira: JiraClientConfig = {
-    baseUrl: requiredEnv(env, "JIRA_BASE_URL"),
-    email: requiredEnv(env, "JIRA_EMAIL"),
-    apiToken: await resolveToken(env),
+    baseUrl,
+    ...credentials,
     defaultProject: env.JIRA_DEFAULT_PROJECT?.trim() || undefined,
     customFields: parseCustomFields(env.JIRA_CUSTOM_FIELDS),
     allowedProjects: parseAllowlist(env.JIRA_ALLOWED_PROJECTS),

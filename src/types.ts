@@ -10,8 +10,15 @@ export type CustomFieldMapping = {
 
 export type JiraClientConfig = {
   baseUrl: string;
-  email: string;
-  apiToken: string;
+  /** Email and API token (Basic auth); unset when the session cookie is used. */
+  email?: string;
+  apiToken?: string;
+  /** Cookie header value `tenant.session.token=<value>` of a browser signed in to Jira. */
+  sessionCookie?: string;
+  /** Reads the session cookie again, so a refreshed one is used without restarting the server. */
+  reloadSessionCookie?: () => Promise<string>;
+  /** What to tell the person when the session is not accepted. */
+  sessionExpiredHint?: string;
   defaultProject?: string;
   customFields: CustomFieldMapping[];
   // Hard limits enforced by the server; unset means everything the token can see.

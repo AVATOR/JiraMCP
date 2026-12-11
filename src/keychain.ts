@@ -2,6 +2,7 @@
 // It goes through the system `security` tool (never a shell), so there is no native dependency.
 
 import { spawn } from "node:child_process";
+import { normalizeSessionCookie } from "./auth.js";
 import { errorMessage } from "./errors.js";
 
 /**
@@ -59,6 +60,20 @@ export function keychainServiceFor(baseUrl: string): string {
   return `jira-mcp:${new URL(baseUrl).host}`;
 }
 
+/** Keychain account of a stored session cookie; the service names the site. */
+export const SESSION_KEYCHAIN_ACCOUNT = "session-cookie";
+
+/**
+ * Keychain service name for the session cookie of a Jira site, kept apart from the API token item
+ * so storing one never replaces the other.
+ *
+ * @param baseUrl Jira site URL.
+ * @returns Service name such as "jira-mcp-session:your-company.atlassian.net".
+ */
+export function sessionKeychainServiceFor(baseUrl: string): string {
+  return `jira-mcp-session:${new URL(baseUrl).host}`;
+}
+
 /**
  * Explains why a Keychain service may not be read for a Jira site. The service must be the one
  * the wizard derives from the site (`jira-mcp:<host>`): a config file or `.env` that comes with a
@@ -67,24 +82,31 @@ export function keychainServiceFor(baseUrl: string): string {
  *
  * @param service Keychain service name (JIRA_API_TOKEN_KEYCHAIN).
  * @param baseUrl Jira site URL the token would be sent to.
+ * @param serviceFor How the service is derived from the site: the API token's, or the session cookie's.
  * @returns A message describing the mismatch, or undefined when the service belongs to the site.
  */
-export function keychainServiceProblem(service: string, baseUrl: string | undefined): string | undefined {
+export function keychainServiceProblem(
+  service: string,
+  baseUrl: string | undefined,
+  serviceFor: (baseUrl: string) => string = keychainServiceFor
+): string | undefined {
+  const variable = serviceFor === keychainServiceFor ? "JIRA_API_TOKEN_KEYCHAIN" : "JIRA_SESSION_COOKIE_KEYCHAIN";
+
   if (!baseUrl?.trim()) {
-    return "JIRA_BASE_URL is required to use JIRA_API_TOKEN_KEYCHAIN";
+    return `JIRA_BASE_URL is required to use ${variable}`;
   }
 
   let expected: string;
 
   try {
-    expected = keychainServiceFor(baseUrl.trim());
+    expected = serviceFor(baseUrl.trim());
   } catch {
     return `JIRA_BASE_URL is not a valid URL: ${baseUrl}`;
   }
 
   return service === expected
     ? undefined
-    : `the Keychain service "${service}" does not belong to ${baseUrl.trim()}; expected "${expected}". Store the token with \`jira-mcp-add --keychain\`.`;
+    : `the Keychain service "${service}" does not belong to ${baseUrl.trim()}; expected "${expected}". Store it with \`jira-mcp-add --keychain\`.`;
 }
 
 /**
@@ -93,12 +115,14 @@ export function keychainServiceProblem(service: string, baseUrl: string | undefi
  * @param service Keychain service name (JIRA_API_TOKEN_KEYCHAIN).
  * @param account Keychain account, the Atlassian email.
  * @param run The `security` runner.
+ * @param what What the item holds, for error messages.
  * @returns The token; throws with the service and account when it cannot be read.
  */
 export async function readKeychainToken(
   service: string,
   account: string,
-  run: SecurityRunner = runSecurity
+  run: SecurityRunner = runSecurity,
+  what = "API token"
 ): Promise<string> {
   let output: string;
 
@@ -106,7 +130,7 @@ export async function readKeychainToken(
     output = await run(["find-generic-password", "-s", service, "-a", account, "-w"]);
   } catch (error) {
     throw new Error(
-      `Cannot read the API token from the macOS Keychain (service "${service}", account "${account}"): ${errorMessage(error)}. Store it with \`jira-mcp-add --keychain\`.`,
+      `Cannot read the ${what} from the macOS Keychain (service "${service}", account "${account}"): ${errorMessage(error)}. Store it with \`jira-mcp-add --keychain\`.`,
       { cause: error }
     );
   }
@@ -114,7 +138,7 @@ export async function readKeychainToken(
   const token = output.trim();
 
   if (!token) {
-    throw new Error(`The Keychain item (service "${service}", account "${account}") holds an empty token.`);
+    throw new Error(`The Keychain item (service "${service}", account "${account}") holds an empty ${what}.`);
   }
 
   return token;
@@ -213,4 +237,37 @@ export async function resolveApiToken(
   }
 
   return read(service, email);
+}
+
+/**
+ * The session cookie for the server: JIRA_SESSION_COOKIE when set, otherwise the Keychain item named
+ * by JIRA_SESSION_COOKIE_KEYCHAIN (account "session-cookie").
+ *
+ * @param env Environment variables.
+ * @param read Keychain reader.
+ * @returns Cookie header value `tenant.session.token=<value>`; throws when it is missing or malformed.
+ */
+export async function resolveSessionCookie(
+  env: NodeJS.ProcessEnv,
+  read: typeof readKeychainToken = readKeychainToken
+): Promise<string> {
+  const cookie = env.JIRA_SESSION_COOKIE?.trim();
+
+  if (cookie) {
+    return normalizeSessionCookie(cookie);
+  }
+
+  const service = env.JIRA_SESSION_COOKIE_KEYCHAIN?.trim();
+
+  if (!service) {
+    throw new Error("Missing required environment variable: JIRA_SESSION_COOKIE (or JIRA_SESSION_COOKIE_KEYCHAIN)");
+  }
+
+  const problem = keychainServiceProblem(service, env.JIRA_BASE_URL, sessionKeychainServiceFor);
+
+  if (problem) {
+    throw new Error(`Refusing to read the Keychain: ${problem}`);
+  }
+
+  return normalizeSessionCookie(await read(service, SESSION_KEYCHAIN_ACCOUNT, undefined, "session cookie"));
 }

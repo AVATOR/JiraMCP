@@ -26,6 +26,11 @@ Required variables:
 - `JIRA_EMAIL`
 - `JIRA_API_TOKEN` — or, on macOS, `JIRA_API_TOKEN_KEYCHAIN` instead (see _Keeping the token in the macOS Keychain_)
 
+Or, when you cannot create an API token (an SSO policy, say), sign in with the browser's session cookie
+instead of `JIRA_EMAIL` and the token: `JIRA_SESSION_COOKIE`, or on macOS `JIRA_SESSION_COOKIE_KEYCHAIN`, or
+on macOS `JIRA_SESSION_COOKIE_FROM=chrome` to read it from Chrome by itself (see _Signing in with the browser
+session cookie_). Only one way to sign in may be set.
+
 Optional variables:
 
 - `JIRA_DEFAULT_PROJECT` — project used by `jira_get_project_issues` when no key is given
@@ -63,8 +68,8 @@ Notes:
   the token on a dedicated Atlassian account with access to just those projects.
   The server is read-only regardless, but the token itself is not.
 - `JIRA_BASE_URL` is your site root, for example `https://your-company.atlassian.net`,
-  with no `/jira` or `/browse/...` suffix. It must be `https://`: Basic auth sends the
-  token with every request, so plain `http://` is refused (only `localhost` is allowed, for tests).
+  with no `/jira` or `/browse/...` suffix. It must be `https://`: every request carries the
+  token or the session cookie, so plain `http://` is refused (only `localhost` is allowed, for tests).
 - **Restricting what the agent can read.** The token sees everything its account sees, and a
   prompt injection in one ticket could steer the agent elsewhere. `JIRA_ALLOWED_PROJECTS=ABC,XYZ`
   and `CONFLUENCE_ALLOWED_SPACES=DOCS` make the server itself refuse the rest: issue and page
@@ -87,6 +92,51 @@ Notes:
   and is not covered by this setup.
 - Revoke a token on the same page the moment it leaks — for instance if it ends
   up pasted into a chat, a commit, or a shared config file.
+
+### Signing in with the browser session cookie
+
+When an API token is not an option, the server can use the session of a browser that is signed in to
+Jira (through SSO or otherwise). It sends the `tenant.session.token` cookie instead of Basic auth and
+sees exactly what you see in the browser. The cookie lives only as long as that Jira session: with SSO
+that is often a day, after which it has to be copied again.
+
+1. Run `npx jira-mcp-add` in a terminal and choose **Browser session cookie** (or pass `--cookie`).
+2. In the browser where you are signed in to Jira: DevTools → **Application** (Safari: **Storage**) →
+   **Cookies** → `https://your-company.atlassian.net` → copy the value of `tenant.session.token`.
+   The bare value, `tenant.session.token=…` or a whole copied `Cookie:` header are all accepted.
+3. Paste it (input is hidden). The wizard checks it with Jira and, on macOS, stores it in the Keychain
+   under `jira-mcp-session:<your-site>` (account `session-cookie`), apart from any API token.
+
+When the session ends, sign in to Jira in the browser again, copy the fresh cookie and run
+`npx jira-mcp-add --refresh-cookie`. It replaces the Keychain item, and a running server picks it up on
+its next request, so the MCP client needs no restart. (A cookie written into the config as
+`JIRA_SESSION_COOKIE` cannot be refreshed that way: re-run the wizard and restart the client.)
+
+#### Reading the cookie from Chrome automatically (opt-in, macOS)
+
+Instead of pasting, the server can read the cookie from Chrome itself whenever it needs a fresh one. You still
+sign in to Jira in Chrome (once a day with SSO), but nothing has to be copied. The wizard offers it as
+**Read it from Chrome automatically** (or pass `--chrome`); it writes `JIRA_SESSION_COOKIE_FROM=chrome`, or
+`chrome:Profile 1` for another Chrome profile.
+
+- The server reads a copy of Chrome's cookie database with the system `sqlite3`, takes only
+  `tenant.session.token` of your Jira host, and decrypts it with Chrome's key from the Keychain item
+  "Chrome Safe Storage". macOS asks to allow that: choose **Allow**. The key is kept in memory, so it asks once
+  per server start (about once per MCP client session).
+- That key decrypts **all** Chrome cookies, not only Jira's, which is why this mode is opt-in and pasting stays
+  the default. The server reads the key only when `JIRA_SESSION_COOKIE_FROM` names Chrome and never stores it
+  or the cookie anywhere.
+- **Avoid "Always Allow".** The program macOS asks about is the system `security` tool, not this server, so
+  "Always Allow" lets any program on the Mac read the key silently and decrypt every Chrome cookie. If you chose
+  it, undo it in Keychain Access → "Chrome Safe Storage" → Access Control → remove `security`.
+- The cookie is read when the server first needs it (so it can start before you sign in) and again whenever
+  Jira stops accepting it. When Chrome holds no session, the error says to sign in to Jira in Chrome.
+- Google Chrome only; Safari, Firefox and other Chromium browsers are not read.
+
+Before its first request, and every 10 minutes after, the server asks Jira who is signed in, so an
+expired session fails with a message saying what to do instead of returning what an anonymous visitor
+would see. Treat the cookie like a password: it is your whole browser session, not a scoped token.
+Signing out of Jira in the browser ends it.
 
 ### Custom fields
 
@@ -149,9 +199,12 @@ of writing it, for pasting into a config by hand.
 `--stdin` reads one answer per line from piped input instead of a terminal, for scripted setup.
 `--keychain` stores the token in the macOS Keychain instead of the config file (the wizard asks
 about it on its own when it runs in a macOS terminal).
+`--cookie` signs in with the browser session cookie instead of an API token (in a terminal the wizard
+asks which one), `--chrome` has the server read it from Chrome by itself, and `--refresh-cookie` replaces an
+expired pasted cookie in the Keychain.
 
 `npx jira-mcp-add --list` shows every Jira entry found in the client config files and asks Jira
-whether its token still works (the token itself is never printed; the exit code is 1 when one was
+whether its token or session cookie still works (the token itself is never printed; the exit code is 1 when one was
 rejected). `npx jira-mcp-add --remove [name]` deletes an entry after confirmation, without touching
 the rest of the file; for a Keychain entry it also offers to delete the Keychain item.
 

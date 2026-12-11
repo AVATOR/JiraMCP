@@ -2,8 +2,16 @@
 
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
-import { baseUrlProblem, basicAuthHeader } from "../auth.js";
-import { deleteKeychainToken, keychainServiceProblem, readKeychainToken } from "../keychain.js";
+import { CHROME_SESSION_HINT, SESSION_EXPIRED_HINT, authHeaders, baseUrlProblem } from "../auth.js";
+import { readChromeSessionCookie } from "../chrome-cookies.js";
+import {
+  SESSION_KEYCHAIN_ACCOUNT,
+  deleteKeychainToken,
+  keychainServiceFor,
+  keychainServiceProblem,
+  readKeychainToken,
+  sessionKeychainServiceFor
+} from "../keychain.js";
 import { getIn, readJson, targets, type ConfigTarget } from "./config-files.js";
 import { confirm, log, select } from "./prompt.js";
 import { errorMessage } from "../errors.js";
@@ -16,7 +24,33 @@ export type FoundEntry = {
   // Empty when the token lives in the Keychain (keychainService) instead of the config.
   apiToken: string;
   keychainService?: string;
+  /** Browser session cookie written into the config (JIRA_SESSION_COOKIE). */
+  sessionCookie?: string;
+  /** Keychain service holding the session cookie (JIRA_SESSION_COOKIE_KEYCHAIN). */
+  sessionKeychainService?: string;
+  /** Browser the server reads the session cookie from (JIRA_SESSION_COOKIE_FROM), e.g. "chrome". */
+  sessionSource?: string;
 };
+
+/**
+ * The Keychain item an entry reads its credential from.
+ *
+ * @param entry A configured server entry.
+ * @returns Service and account of the item, or undefined when the credential is in the config itself.
+ */
+export function keychainItemOf(entry: FoundEntry): { service: string; account: string; what: string } | undefined {
+  if (entry.sessionCookie || entry.apiToken || entry.sessionSource) {
+    return undefined;
+  }
+
+  if (entry.sessionKeychainService) {
+    return { service: entry.sessionKeychainService, account: SESSION_KEYCHAIN_ACCOUNT, what: "session cookie" };
+  }
+
+  return entry.keychainService
+    ? { service: entry.keychainService, account: entry.email, what: "API token" }
+    : undefined;
+}
 
 export type TokenStatus = { state: "ok" | "invalid" | "unreachable"; detail: string };
 
@@ -52,18 +86,31 @@ export async function findEntries(
         JIRA_BASE_URL: baseUrl,
         JIRA_EMAIL: email,
         JIRA_API_TOKEN: apiToken,
-        JIRA_API_TOKEN_KEYCHAIN
+        JIRA_API_TOKEN_KEYCHAIN,
+        JIRA_SESSION_COOKIE,
+        JIRA_SESSION_COOKIE_KEYCHAIN,
+        JIRA_SESSION_COOKIE_FROM
       } = env ?? {};
-      const keychainService = typeof JIRA_API_TOKEN_KEYCHAIN === "string" ? JIRA_API_TOKEN_KEYCHAIN : undefined;
+      const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+      const keychainService = text(JIRA_API_TOKEN_KEYCHAIN);
+      const sessionCookie = text(JIRA_SESSION_COOKIE);
+      const sessionKeychainService = text(JIRA_SESSION_COOKIE_KEYCHAIN);
+      const sessionSource = text(JIRA_SESSION_COOKIE_FROM);
 
-      if (typeof baseUrl === "string" && (typeof apiToken === "string" || keychainService)) {
+      if (
+        typeof baseUrl === "string" &&
+        (typeof apiToken === "string" || keychainService || sessionCookie || sessionKeychainService || sessionSource)
+      ) {
         found.push({
           target,
           name,
           baseUrl,
           email: typeof email === "string" ? email : "",
           apiToken: typeof apiToken === "string" ? apiToken : "",
-          keychainService
+          keychainService,
+          sessionCookie,
+          sessionKeychainService,
+          sessionSource
         });
       }
     }
@@ -73,24 +120,34 @@ export async function findEntries(
 }
 
 /**
- * Asks Jira who the token belongs to: 200 means it works, 401/403 means it was revoked or expired.
+ * Asks Jira who the credential belongs to: 200 means it works, 401/403 means the token was revoked
+ * or the session expired.
  *
  * @param entry Entry holding the credentials.
  * @param fetchImpl fetch, replaceable in tests.
  * @param readToken Keychain reader for entries that keep the token there, replaceable in tests.
+ * @param readChrome Reads the session cookie from Chrome for entries that use it, replaceable in tests.
  * @returns Whether the token works, with a short explanation.
  */
 export async function checkToken(
   entry: FoundEntry,
   fetchImpl: typeof fetch = fetch,
-  readToken: typeof readKeychainToken = readKeychainToken
+  readToken: typeof readKeychainToken = readKeychainToken,
+  readChrome: typeof readChromeSessionCookie = readChromeSessionCookie
 ): Promise<TokenStatus> {
   // The entry comes from a file that may have been cloned with a repository: never send a
   // credential over plain http, and never read a Keychain item that does not belong to the site.
+  const item = keychainItemOf(entry);
+  const usesSession = Boolean(entry.sessionCookie || entry.sessionKeychainService || entry.sessionSource);
+  const hint = entry.sessionSource ? CHROME_SESSION_HINT : SESSION_EXPIRED_HINT;
   const problem =
     baseUrlProblem(entry.baseUrl) ??
-    (!entry.apiToken && entry.keychainService
-      ? keychainServiceProblem(entry.keychainService, entry.baseUrl)
+    (item
+      ? keychainServiceProblem(
+          item.service,
+          entry.baseUrl,
+          usesSession ? sessionKeychainServiceFor : keychainServiceFor
+        )
       : undefined);
 
   if (problem) {
@@ -98,21 +155,29 @@ export async function checkToken(
   }
 
   try {
-    const apiToken =
-      entry.apiToken || !entry.keychainService ? entry.apiToken : await readToken(entry.keychainService, entry.email);
+    const secret = entry.sessionSource
+      ? await readChrome(entry.baseUrl, entry.sessionSource)
+      : item
+        ? await readToken(item.service, item.account, undefined, item.what)
+        : undefined;
+    const headers = usesSession
+      ? authHeaders({ sessionCookie: secret ?? entry.sessionCookie })
+      : authHeaders({ email: entry.email, apiToken: secret ?? entry.apiToken });
     const response = await fetchImpl(`${entry.baseUrl.replace(/\/+$/, "")}/rest/api/3/myself`, {
-      headers: { Authorization: basicAuthHeader(entry.email, apiToken), Accept: "application/json" },
+      headers: { ...headers, Accept: "application/json" },
       signal: AbortSignal.timeout(10_000)
     });
 
     if (response.ok) {
-      return { state: "ok", detail: "token works" };
+      return { state: "ok", detail: usesSession ? "session works" : "token works" };
     }
 
     if (response.status === 401 || response.status === 403) {
       return {
         state: "invalid",
-        detail: `rejected (${response.status}): the token expired or was revoked, create a new one and re-run the wizard`
+        detail: usesSession
+          ? `rejected (${response.status}): ${hint}`
+          : `rejected (${response.status}): the token expired or was revoked, create a new one and re-run the wizard`
       };
     }
 
@@ -210,13 +275,15 @@ export async function runRemove(cwd: string, name?: string): Promise<boolean> {
   log.success(removed ? `Removed ${chosen.name} from ${chosen.target.file}` : "The entry was already gone.");
 
   // Other entries for the same site may still use the Keychain item, so only the last one offers to delete it.
-  const shared = entries.some(
-    (entry) => entry !== chosen && entry.keychainService === chosen.keychainService && entry.email === chosen.email
-  );
+  const item = keychainItemOf(chosen);
+  const shared = entries.some((entry) => {
+    const other = entry !== chosen ? keychainItemOf(entry) : undefined;
+    return other?.service === item?.service && other?.account === item?.account;
+  });
 
-  if (removed && chosen.keychainService && !shared) {
-    if (await confirm(`Also delete the token from the macOS Keychain (${chosen.keychainService})?`, true)) {
-      const deleted = await deleteKeychainToken(chosen.keychainService, chosen.email).catch((error: Error) => {
+  if (removed && item && !shared) {
+    if (await confirm(`Also delete the ${item.what} from the macOS Keychain (${item.service})?`, true)) {
+      const deleted = await deleteKeychainToken(item.service, item.account).catch((error: Error) => {
         log.warn(`Could not delete the Keychain item: ${error.message}`);
         return false;
       });
@@ -225,7 +292,9 @@ export async function runRemove(cwd: string, name?: string): Promise<boolean> {
   }
 
   log.note(
-    "Revoke the API token at https://id.atlassian.com/manage-profile/security/api-tokens if it is no longer used."
+    chosen.sessionCookie || chosen.sessionKeychainService || chosen.sessionSource
+      ? "Sign out of Jira in the browser to end the session the cookie belongs to, if it is no longer used."
+      : "Revoke the API token at https://id.atlassian.com/manage-profile/security/api-tokens if it is no longer used."
   );
   return removed;
 }
