@@ -4,7 +4,7 @@ import { unlink } from "node:fs/promises";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
-import { baseUrlProblem, basicAuthHeader } from "./auth.js";
+import { SESSION_EXPIRED_HINT, authHeaders, baseUrlProblem, type Credentials } from "./auth.js";
 import type { JsonValue } from "./types.js";
 import { errorMessage } from "./errors.js";
 
@@ -25,11 +25,18 @@ export const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 // Safety cap when walking a paginated listing to its end.
 export const MAX_LIST_PAGES = 20;
 
-export type HttpConfig = {
+export type HttpConfig = Credentials & {
   baseUrl: string;
-  email: string;
-  apiToken: string;
+  /** Reads the session cookie again (Keychain or Chrome), so a refreshed cookie is used without a restart. */
+  reloadSessionCookie?: () => Promise<string>;
+  /** What to tell the person when the session is not accepted; defaults to SESSION_EXPIRED_HINT. */
+  sessionExpiredHint?: string;
 };
+
+// With a session cookie an expired session does not always fail: Jira may answer as an anonymous
+// visitor, with empty results. The session is therefore confirmed before the first request and
+// again after this long.
+export const SESSION_RECHECK_MS = 10 * 60_000;
 
 /** Timeouts that tests shorten; production uses the defaults above. */
 export type HttpTimeouts = {
@@ -43,6 +50,8 @@ export type HttpTimeouts = {
 type SendOptions = {
   /** The timeout covers the headers only; the caller streams the body and guards it itself. */
   headersOnly?: boolean;
+  /** This is the session check itself, which must not wait for a session check. */
+  skipSessionCheck?: boolean;
 };
 
 /**
@@ -125,7 +134,15 @@ const READ_ONLY_POST_PATHS = new Set(["/rest/api/3/search/approximate-count"]);
  */
 export class AtlassianHttp {
   readonly baseUrl: string;
-  private readonly authHeader: string;
+  private authHeaders: Record<string, string>;
+  private readonly reloadSessionCookie?: () => Promise<string>;
+  /** Authenticated by the session cookie of a browser rather than an API token. */
+  readonly usesSession: boolean;
+  private readonly sessionExpiredHint: string;
+  /** Why the last reload found no usable cookie, shown with the session error. */
+  private reloadFailure?: string;
+  private sessionConfirmedAt = Number.NEGATIVE_INFINITY;
+  private sessionCheck?: Promise<void>;
 
   constructor(
     config: HttpConfig,
@@ -140,7 +157,98 @@ export class AtlassianHttp {
     }
 
     this.baseUrl = config.baseUrl.replace(/\/$/, "");
-    this.authHeader = basicAuthHeader(config.email, config.apiToken);
+    this.usesSession = Boolean(config.sessionCookie || config.reloadSessionCookie);
+    // A cookie read from Chrome is loaded on first use, so the server can start before Jira is signed in.
+    this.authHeaders = this.usesSession && !config.sessionCookie ? {} : authHeaders(config);
+    this.reloadSessionCookie = this.usesSession ? config.reloadSessionCookie : undefined;
+    this.sessionExpiredHint = config.sessionExpiredHint ?? SESSION_EXPIRED_HINT;
+  }
+
+  /**
+   * Asks Jira whether the current session cookie is signed in.
+   *
+   * @returns The status line when it is not, undefined when it is.
+   */
+  private async sessionRejection(): Promise<string | undefined> {
+    const response = await this.send(new URL(`${this.baseUrl}/rest/api/3/myself`), "application/json", undefined, {
+      skipSessionCheck: true
+    });
+    const text = await response.text();
+
+    try {
+      if (response.ok && (JSON.parse(text) as { accountId?: unknown }).accountId) {
+        return undefined;
+      }
+    } catch {
+      // An HTML sign-in page: not signed in.
+    }
+
+    return `${response.status} ${response.statusText}`;
+  }
+
+  /**
+   * Picks up a cookie refreshed since start-up (`jira-mcp-add --refresh-cookie` writes it to the Keychain).
+   *
+   * @returns True when a different cookie was loaded.
+   */
+  private async reloadCookie(): Promise<boolean> {
+    if (!this.reloadSessionCookie) {
+      return false;
+    }
+
+    try {
+      const next = authHeaders({ sessionCookie: await this.reloadSessionCookie() });
+      this.reloadFailure = undefined;
+
+      if (next.Cookie === this.authHeaders.Cookie) {
+        return false;
+      }
+
+      this.authHeaders = next;
+      return true;
+    } catch (error) {
+      this.reloadFailure = errorMessage(error);
+      return false;
+    }
+  }
+
+  /**
+   * In session-cookie mode, confirms the session is still signed in (at most every SESSION_RECHECK_MS),
+   * so an expired cookie fails loudly instead of returning what an anonymous visitor would see.
+   * Concurrent callers share one check.
+   */
+  private async ensureSession(): Promise<void> {
+    if (!this.usesSession || Date.now() - this.sessionConfirmedAt < SESSION_RECHECK_MS) {
+      return;
+    }
+
+    this.sessionCheck ??= (async () => {
+      try {
+        // Nothing loaded yet (a cookie read from Chrome on first use): load it before asking Jira.
+        if (!this.authHeaders.Cookie && !(await this.reloadCookie())) {
+          throw new Error(
+            `No Jira session cookie: ${this.reloadFailure ?? "none was found"}. ${this.sessionExpiredHint}`
+          );
+        }
+
+        let rejection = await this.sessionRejection();
+
+        if (rejection && (await this.reloadCookie())) {
+          rejection = await this.sessionRejection();
+        }
+
+        if (rejection) {
+          const why = this.reloadFailure ? ` ${this.reloadFailure}.` : "";
+          throw new Error(`Jira did not accept the session (${rejection}):${why} ${this.sessionExpiredHint}`);
+        }
+
+        this.sessionConfirmedAt = Date.now();
+      } finally {
+        this.sessionCheck = undefined;
+      }
+    })();
+
+    await this.sessionCheck;
   }
 
   /**
@@ -168,6 +276,12 @@ export class AtlassianHttp {
     const deadline = Date.now() + REQUEST_DEADLINE_MS;
     const requestMs = this.timeouts.requestMs ?? REQUEST_TIMEOUT_MS;
 
+    if (!options.skipSessionCheck) {
+      await this.ensureSession();
+    }
+
+    let cookieReloaded = false;
+
     for (let attempt = 0; ; attempt++) {
       const started = Date.now();
       let response: Response;
@@ -179,7 +293,7 @@ export class AtlassianHttp {
           method,
           headers: {
             Accept: accept,
-            Authorization: this.authHeader,
+            ...this.authHeaders,
             ...(body === undefined ? {} : { "Content-Type": "application/json" })
           },
           body,
@@ -196,6 +310,17 @@ export class AtlassianHttp {
 
       this.log(method, url, String(response.status), started, attempt);
       this.observe?.({ outcome: String(response.status), retry: attempt > 0, durationMs: Date.now() - started });
+
+      // The session ended mid-run: repeat the request once with a cookie refreshed in the Keychain.
+      if (response.status === 401 && this.usesSession && !cookieReloaded && !options.skipSessionCheck) {
+        cookieReloaded = true;
+
+        if (await this.reloadCookie()) {
+          await discardBody(response);
+          attempt--;
+          continue;
+        }
+      }
 
       if (RETRY_STATUSES.has(response.status) && attempt < MAX_RETRIES) {
         const delay = retryDelayMs(response, attempt);
@@ -214,7 +339,7 @@ export class AtlassianHttp {
 
   /**
    * Writes one debug line per request: method, path and query, outcome, duration and retry number.
-   * The Authorization header and the host are never part of it.
+   * The credentials and the host are never part of it.
    *
    * @param method HTTP method.
    * @param url Request URL.
@@ -277,7 +402,7 @@ export class AtlassianHttp {
 
     if (!response.ok) {
       throw new Error(
-        `${path.startsWith("/wiki/") ? "Confluence" : "Jira"} request failed (${response.status} ${response.statusText}) for ${path}: ${trimBody(text)}`
+        `${path.startsWith("/wiki/") ? "Confluence" : "Jira"} request failed (${response.status} ${response.statusText}) for ${path}: ${trimBody(text)}${this.sessionHint(response)}`
       );
     }
 
@@ -285,14 +410,34 @@ export class AtlassianHttp {
       return JSON.parse(text) as T;
     } catch {
       const contentType = response.headers.get("content-type") ?? "none";
-      throw new Error(`Unexpected non-JSON response from ${path} (content-type ${contentType}): ${trimBody(text)}`);
+      // In session mode an HTML answer is almost always the sign-in page of an expired session.
+      const hint = this.usesSession && contentType.includes("html") ? ` (${this.sessionExpiredHint})` : "";
+      throw new Error(
+        `Unexpected non-JSON response from ${path} (content-type ${contentType})${hint}: ${trimBody(text)}`
+      );
     }
   }
 
   /**
+   * The note appended to a failed request when the session cookie is the likely cause.
+   *
+   * @param response The failed response.
+   * @returns " — <hint>" for 401/403 in session mode, otherwise an empty string.
+   */
+  private sessionHint(response: Response): string {
+    if (this.usesSession && (response.status === 401 || response.status === 403)) {
+      // The next request confirms the session again instead of trusting the last check.
+      this.sessionConfirmedAt = Number.NEGATIVE_INFINITY;
+      return ` — ${this.sessionExpiredHint}`;
+    }
+
+    return "";
+  }
+
+  /**
    * Streams file content to disk, refusing files above the size limit. Atlassian redirects
-   * attachment content to a signed media URL; fetch follows it and drops the Authorization header
-   * cross-origin, which that URL does not need.
+   * attachment content to a signed media URL; fetch follows it and drops the Authorization and
+   * Cookie headers cross-origin, which that URL does not need.
    *
    * @param path API path of the content endpoint.
    * @param label Name of the file used in error messages.
@@ -311,7 +456,9 @@ export class AtlassianHttp {
 
     if (!response.ok) {
       await discardBody(response);
-      throw new Error(`Attachment download failed (${response.status} ${response.statusText}) for ${label}`);
+      throw new Error(
+        `Attachment download failed (${response.status} ${response.statusText}) for ${label}${this.sessionHint(response)}`
+      );
     }
 
     const length = Number(response.headers.get("content-length"));

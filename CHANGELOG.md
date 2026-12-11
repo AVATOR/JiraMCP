@@ -4,6 +4,15 @@
 
 ### Added
 
+- Sign-in with the browser session cookie (`tenant.session.token`) for sites where an API token cannot be created,
+  such as under an SSO policy: `JIRA_SESSION_COOKIE`, or on macOS `JIRA_SESSION_COOKIE_KEYCHAIN` (service
+  `jira-mcp-session:<host>`). `jira-mcp-add --cookie` (or choosing it in the wizard) sets it up and
+  `jira-mcp-add --refresh-cookie` replaces an expired cookie, which a running server picks up without a restart.
+  The server confirms the session before its first request and every 10 minutes, so an expired session is an
+  error with a hint rather than anonymous, empty results. `--list` and `--remove` understand such entries.
+- Opt-in reading of the session cookie from Google Chrome on macOS: `JIRA_SESSION_COOKIE_FROM=chrome` (or
+  `chrome:<profile>`, `jira-mcp-add --chrome`). The server decrypts Chrome's cookie with its "Chrome Safe Storage"
+  key whenever it needs a fresh one, so after signing in to Jira in Chrome nothing has to be copied.
 - Optional macOS Keychain storage for the API token: `JIRA_API_TOKEN_KEYCHAIN` names the Keychain item (account
   `JIRA_EMAIL`) read when `JIRA_API_TOKEN` is not set. `jira-mcp-add --keychain` stores the token there (the wizard
   also offers it in a macOS terminal), and `--list` and `--remove` understand such entries.
